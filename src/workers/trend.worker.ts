@@ -75,6 +75,9 @@ export class TrendWorker extends BaseWorker {
             await this._processor.computeTrend(data.name as string, range)
             return this._success(msgData)
         } catch (e) {
+            // The computation is settled by trend messages, not by this commission's reply, so a failure that sent
+            // only the reply would leave it waiting for good.
+            this._postMessage({ action: 'trend-error', error: String(e), name: data.name, rn: msgData.rn })
             return this._failure(msgData, e as string)
         }
     }

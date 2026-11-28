@@ -26,7 +26,7 @@ type TrendComputationProps = {
     name: string
     onEpochReady: (epoch: BiosignalTrendEpoch) => void
     reject: (reason: string) => void
-    resolve: (value: unknown) => void
+    resolve: (value: number | undefined) => void
 }
 
 export default class TrendWorkerSubstitute implements BiosignalTrendService {
@@ -44,8 +44,8 @@ export default class TrendWorkerSubstitute implements BiosignalTrendService {
             return
         }
         if (data.action === 'trend-complete') {
-            const { name } = data as unknown as { name: string }
-            this._trendComputations.get(name)?.resolve(undefined)
+            const { computedUpTo, name } = data as unknown as { computedUpTo?: number, name: string }
+            this._trendComputations.get(name)?.resolve(typeof computedUpTo === 'number' ? computedUpTo : undefined)
             this._trendComputations.delete(name)
             return
         }
@@ -62,9 +62,9 @@ export default class TrendWorkerSubstitute implements BiosignalTrendService {
     }
 
     computeTrend (name: string, range?: number[]) {
-        let resolveFn!: (value: unknown) => void
+        let resolveFn!: (value: number | undefined) => void
         let rejectFn!: (reason: string) => void
-        const result = new Promise<unknown>((res, rej) => {
+        const result = new Promise<number | undefined>((res, rej) => {
             resolveFn = res
             rejectFn = rej
         })

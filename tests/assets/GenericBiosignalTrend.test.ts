@@ -218,6 +218,34 @@ describe('GenericBiosignalTrend', () => {
             await compute
             expect(mockService.computeTrend).toHaveBeenCalledWith('aeeg-test', [30, 60])
         })
+
+        it('should record where a computation that stopped short of its range ended', async () => {
+            const trend = new GenericBiosignalTrend(
+                'aeeg-test', 'aEEG', baseDerivation, mockService as any, { samplingRate: 0.133, epochLength: 15 }
+            )
+            mockService._setResult(Promise.resolve(45))
+            await trend.computeTrend([0, 90])
+            expect(trend.computedUpToSec).toBe(45)
+        })
+
+        it('should accept a computation started by a trend-complete listener', async () => {
+            const trend = new GenericBiosignalTrend(
+                'aeeg-test', 'aEEG', baseDerivation, mockService as any, { samplingRate: 0.133, epochLength: 15 }
+            )
+            // Dispatch is synchronous, so the listener runs inside the computation that announced its completion.
+            let next: Promise<void> | undefined
+            vi.spyOn(trend, 'dispatchEvent').mockImplementation((event: string) => {
+                if (event === 'trend-complete' && !next) {
+                    next = trend.computeTrend([30, 60])
+                }
+                return true
+            })
+            await trend.computeTrend([0, 30])
+            await next
+            expect(mockService.computeTrend).toHaveBeenNthCalledWith(1, 'aeeg-test', [0, 30])
+            expect(mockService.computeTrend).toHaveBeenNthCalledWith(2, 'aeeg-test', [30, 60])
+            expect(trend.computedUpToSec).toBe(60)
+        })
     })
 
     describe('cancelTrendComputation', () => {

@@ -1214,14 +1214,16 @@ export interface BiosignalTrendService {
      */
     setInterruptions (interruptions: SignalInterruptionMap): void
     /**
-     * Start computing the trend signal.
+     * Start computing the trend signal. `result` resolves when the computation ends: with the end in seconds of the
+     * last epoch computed when it stopped short of `range` at signal that cannot be read yet, and with undefined when
+     * it covered the whole range.
      * @param name - Name of the trend registered with {@link setupTrend}.
      * @param range - Optional data-unit range `[start, end]` (defaults to the entire recording).
      */
     computeTrend (name: string, range?: number[]): {
         cancel: () => void
         onEpochReady: (callback: (epoch: BiosignalTrendEpoch) => void) => void
-        result: Promise<unknown>
+        result: Promise<number | undefined>
     }
 }
 /**

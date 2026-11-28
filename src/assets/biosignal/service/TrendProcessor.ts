@@ -34,6 +34,12 @@ const V_TO_UV = 1e6
 
 /** Yield to the event loop every this many epochs so the UI stays responsive. */
 const YIELD_EVERY = 5
+/**
+ * Returned for an epoch whose signal cannot be read yet: not committed to the cache, or the reader was writing the
+ * window while it was read. Unlike a gap epoch, which has no signal to compute, this one is computed later, so the
+ * computation stops at it instead of passing over it.
+ */
+const EPOCH_UNAVAILABLE = Symbol('epoch-unavailable')
 
 export default class TrendProcessor {
     /** Names of trends whose computation has been cancelled between epochs. */
@@ -507,6 +513,10 @@ export default class TrendProcessor {
      * message for each completed epoch and a `'trend-complete'` message when done.
      * Cancellation is cooperative: check between epochs via `cancelTrendComputation`.
      *
+     * An epoch whose signal cannot be read yet ends the loop there: `'trend-complete'` then carries
+     * `computedUpTo`, the end in seconds of the last epoch before it, for the caller to resume from.
+     * Passing over it instead would leave a hole the caller has no way to tell from a computed epoch.
+     *
      * @param name - Trend name registered with {@link setupTrend}.
      * @param range - Optional `[start, end]` in seconds; defaults to the full recording.
      */
@@ -551,7 +561,17 @@ export default class TrendProcessor {
                 return false
             }
             const epochIndex = firstEpoch + i
-            const epoch = await this.computeTrendEpoch(name, epochIndex)
+            const epoch = await this._computeEpoch(name, epochIndex)
+            if (epoch === EPOCH_UNAVAILABLE) {
+                if (this._trendSessions.get(name) !== mySession) {
+                    return false
+                }
+                // Everything before this epoch is computed; the caller resumes here once more signal is cached.
+                const computedUpTo = (epochIndex - 1) * step + epochLength
+                Log.debug(`Trend '${name}' stopped at epoch ${epochIndex}: its signal is not readable yet.`, SCOPE)
+                this._postMessage({ action: 'trend-complete', name, totalEpochs, computedUpTo })
+                return true
+            }
             if (epoch !== null) {
                 this._postMessage({
                     action: 'trend-epoch',
@@ -585,10 +605,24 @@ export default class TrendProcessor {
      * @param epochIndex - Absolute index of the epoch within the trend.
      */
     async computeTrendEpoch (name: string, epochIndex: number): Promise<BiosignalTrendEpoch | null> {
+        const epoch = await this._computeEpoch(name, epochIndex)
+        return epoch === EPOCH_UNAVAILABLE ? null : epoch
+    }
+
+    /**
+     * Compute a single epoch with its qualifications: null when the epoch has no values, as a gap epoch has none, and
+     * {@link EPOCH_UNAVAILABLE} when its signal cannot be read yet.
+     * @param name - Name of the trend registered with `setupTrend`.
+     * @param epochIndex - Absolute index of the epoch within the trend.
+     */
+    protected async _computeEpoch (
+        name: string,
+        epochIndex: number,
+    ): Promise<BiosignalTrendEpoch | null | typeof EPOCH_UNAVAILABLE> {
         const quality: BiosignalTrendEpochQuality = {}
         const signal = await this._computeTrendEpochValues(name, epochIndex, quality)
-        if (signal === null) {
-            return null
+        if (signal === null || signal === EPOCH_UNAVAILABLE) {
+            return signal
         }
         return { epochIndex, quality, signal, totalEpochs: 0 }
     }
@@ -606,7 +640,7 @@ export default class TrendProcessor {
         name: string,
         epochIndex: number,
         quality: BiosignalTrendEpochQuality,
-    ): Promise<number[] | null> {
+    ): Promise<number[] | null | typeof EPOCH_UNAVAILABLE> {
         if (!this._inputCache) {
             Log.error(`Cannot compute trend '${name}' epoch ${epochIndex}: no input cache.`, SCOPE)
             return null
@@ -659,9 +693,8 @@ export default class TrendProcessor {
             const rangeStart = mutexCache.inputRangeStartSync()
             const signals = mutexCache.inputSignalsSync()
             if (epochAtEntry === null || epochAtEntry % 2 !== 0 || rangeStart === null || !signals) {
-                // Window metadata is mid-mutation (or not bound yet); skip this epoch — the next
-                // covering cache update recomputes it.
-                return null
+                // Window metadata is mid-mutation (or not bound yet); the epoch is computed once it settles.
+                return EPOCH_UNAVAILABLE
             }
             allSignals = signals
             cacheStart = rangeStart
@@ -683,6 +716,12 @@ export default class TrendProcessor {
             Log.warn(`Trend '${name}' epoch ${epochIndex}: no input signals available.`, SCOPE)
             return null
         }
+        // The status the caller extends by can run ahead of the samples committed to this side's views. An epoch
+        // reaching past them would be computed from a clipped slice and never revisited, so it waits for them.
+        const sampleTime = this._inputChannelSamplingRates[0] ? 1/this._inputChannelSamplingRates[0] : 0
+        if (dataEnd > cacheEnd + sampleTime && cacheEnd < this._totalDataLength - sampleTime) {
+            return EPOCH_UNAVAILABLE
+        }
         if (trendProps.derivation.type === 'pdbsi') {
             const result = await this._computePdbsiEpoch(
                 name, trendProps, allSignals, cacheStart, cacheEnd, dataStart, dataEnd
@@ -690,7 +729,7 @@ export default class TrendProcessor {
             if (mutexCache && mutexCache.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) !== epochAtEntry) {
                 // The reader mutated the window mid-derivation; discard rather than post values
                 // computed from torn samples.
-                return null
+                return EPOCH_UNAVAILABLE
             }
             return result
         }
@@ -729,9 +768,9 @@ export default class TrendProcessor {
         }
         // The last consumer of the live signal views is above — validate the optimistic read
         // before trusting anything derived from them. A mismatch means the reader mutated the
-        // window mid-derivation; discard and let the next covering cache update recompute.
+        // window mid-derivation; discard and compute the epoch again once the window settles.
         if (mutexCache && mutexCache.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) !== epochAtEntry) {
-            return null
+            return EPOCH_UNAVAILABLE
         }
         // Taken from the input channel rather than inferred from the slice length. `_combineChannels`
         // clamps its read to the samples actually present, so a partially cached epoch at the

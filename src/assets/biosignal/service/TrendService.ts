@@ -30,7 +30,7 @@ type TrendComputationProps = {
     name: string
     onEpochReady: (epoch: BiosignalTrendEpoch) => void
     reject: (reason: string) => void
-    resolve: (value: unknown) => void
+    resolve: (value: number | undefined) => void
 }
 
 export default class TrendService extends GenericService implements BiosignalTrendService {
@@ -75,9 +75,9 @@ export default class TrendService extends GenericService implements BiosignalTre
             prior.reject('Superseded by a new computation.')
             this._trendComputations.delete(name)
         }
-        let resolveFn!: (value: unknown) => void
+        let resolveFn!: (value: number | undefined) => void
         let rejectFn!:  (reason: string) => void
-        const result = new Promise<unknown>((res, rej) => {
+        const result = new Promise<number | undefined>((res, rej) => {
             resolveFn = res
             rejectFn  = rej
         })
@@ -126,7 +126,7 @@ export default class TrendService extends GenericService implements BiosignalTre
         if (data.action === 'trend-complete') {
             const trendName = data.name as string
             const comp = this._trendComputations.get(trendName)
-            comp?.resolve(undefined)
+            comp?.resolve(typeof data.computedUpTo === 'number' ? data.computedUpTo : undefined)
             this._trendComputations.delete(trendName)
             return true
         }

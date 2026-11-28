@@ -196,18 +196,20 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
             // including ones added after this was written.
             this.dispatchPayloadEvent('trend-epoch', epoch)
         })
+        let outcome: 'trend-complete' | 'trend-error' | null = null
         try {
-            await compute.result
-            if (version !== this._computeVersion) {
-                return  // superseded by a newer computation
+            const stoppedAt = await compute.result
+            if (version === this._computeVersion) {
+                // A computation that stopped short at signal not yet readable reports where; the rest is computed by
+                // the next call, which starts from here.
+                this._computedUpToSec = stoppedAt ?? range?.[1] ?? Number.MAX_SAFE_INTEGER
+                Log.debug(`Trend '${this._name}' computation complete (up to ${this._computedUpToSec}s).`, SCOPE)
+                outcome = 'trend-complete'
             }
-            this._computedUpToSec = range?.[1] ?? Number.MAX_SAFE_INTEGER
-            Log.debug(`Trend '${this._name}' computation complete (up to ${this._computedUpToSec}s).`, SCOPE)
-            this.dispatchEvent('trend-complete')
         } catch (error: unknown) {
             if (version === this._computeVersion) {
                 Log.error(`Trend '${this._name}' computation interrupted: ${error}`, SCOPE)
-                this.dispatchEvent('trend-error')
+                outcome = 'trend-error'
             }
         } finally {
             // Only clear shared state if this computation is still the active one.
@@ -215,6 +217,11 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
                 this._cancelTrend = null
                 this._computing = false
             }
+        }
+        // Announced only once the computation no longer holds the trend: dispatch is synchronous, and a listener
+        // that answers 'trend-complete' by computing the next range would otherwise be dropped as concurrent.
+        if (outcome) {
+            this.dispatchEvent(outcome)
         }
     }
 
