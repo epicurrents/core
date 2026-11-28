@@ -52,6 +52,7 @@ vi.mock('../../src/assets/biosignal/service/MontageService', () => ({
             destroy: vi.fn().mockResolvedValue(undefined),
             id: 'mock-service-id',
             getSignals: vi.fn().mockResolvedValue(null),
+            remapChannels: vi.fn().mockResolvedValue(true),
             setFilters: vi.fn().mockResolvedValue({ success: true }),
             setInterruptions: vi.fn(),
             setupWorker: vi.fn(),
@@ -71,6 +72,37 @@ class TestBiosignalMontage extends GenericBiosignalMontage {
         super(name, recording, setup, template, manager, config)
     }
 }
+
+/** A montage whose channels are the names of its config's channels, as a concrete montage maps them. */
+class GroupedTestMontage extends TestBiosignalMontage {
+    mapChannels () {
+        this.channels = ((this._config?.channels || []) as any[]).map(c => ({
+            addEventListener: vi.fn(),
+            name: c.name,
+            removeAllEventListeners: vi.fn(),
+        }) as any)
+        return this.channels
+    }
+}
+
+const chan = (name: string, laterality: string) => ({
+    active: name.split('-')[0], label: name, laterality, modality: 'eeg', name, reference: [name.split('-')[1]],
+    unit: 'uV',
+})
+const GROUPED = {
+    description: '',
+    electrodes: [],
+    groups: [
+        { channels: [chan('fp1-f7', 's'), chan('f7-t7', 's')], laterality: 's', name: 'temporal' },
+        { channels: [chan('fp2-f8', 'd'), chan('f8-t8', 'd')], laterality: 'd', name: 'temporal' },
+        { channels: [chan('fz-cz', 'z')], laterality: 'z', name: 'midline' },
+    ],
+    label: 'Grouped',
+    layout: [{ name: 'temporal', primary: true }, 'midline', { name: 'temporal', secondary: true }],
+    name: 'grouped',
+    reference: { common: false, description: '', label: '', type: '', unit: 'uV' },
+}
+const channelNames = (montage: GenericBiosignalMontage) => montage.channels.map(c => c.name)
 
 describe('GenericBiosignalMontage', () => {
     let mockEventBus: any
@@ -322,6 +354,105 @@ describe('GenericBiosignalMontage', () => {
         it('service getter should return the (mocked) montage service', () => {
             const montage = new TestBiosignalMontage('M', mockRecording, mockSetup)
             expect(montage.service.id).toBe('mock-service-id')
+        })
+    })
+
+    describe('grouped templates', () => {
+        const build = (config?: any) => {
+            const montage = new GroupedTestMontage('M', mockRecording, mockSetup, GROUPED, undefined, config)
+            montage.mapChannels()
+            return montage
+        }
+
+        it('should expand a grouped template into the config in the configured side order', () => {
+            const left = build()
+            expect(left.sideOrder).toBe('left')
+            expect((left.config as any).layout).toEqual([2, 1, 2])
+            expect(channelNames(left)).toEqual(['fp1-f7', 'f7-t7', 'fz-cz', 'fp2-f8', 'f8-t8'])
+            const right = build({ sideOrder: 'right' })
+            expect(channelNames(right)).toEqual(['fp2-f8', 'f8-t8', 'fz-cz', 'fp1-f7', 'f7-t7'])
+        })
+
+        it('should list its groups in display order', () => {
+            expect(build().groups.map(g => `${g.laterality}:${g.name}:${g.enabled}`))
+                .toEqual(['s:temporal:true', 'z:midline:true', 'd:temporal:true'])
+        })
+
+        it('should rebuild its channels when the side order changes', async () => {
+            const montage = build()
+            const discarded = [...montage.channels]
+            expect(await montage.setSideOrder('right')).toBe(true)
+            expect(montage.sideOrder).toBe('right')
+            expect(channelNames(montage)).toEqual(['fp2-f8', 'f8-t8', 'fz-cz', 'fp1-f7', 'f7-t7'])
+            expect(montage.service.remapChannels).toHaveBeenCalledTimes(1)
+            expect(montage.service.setFilters).toHaveBeenCalled()
+            for (const old of discarded) {
+                expect(old.removeAllEventListeners).toHaveBeenCalled()
+            }
+            expect(await montage.setSideOrder('right')).toBe(false)
+            expect(montage.service.remapChannels).toHaveBeenCalledTimes(1)
+        })
+
+        it('should hide and show groups, and reset them', async () => {
+            const montage = build()
+            expect(await montage.setGroupEnabled('temporal', false, 'd')).toBe(true)
+            expect(channelNames(montage)).toEqual(['fp1-f7', 'f7-t7', 'fz-cz'])
+            expect(montage.groups.find(g => g.laterality === 'd')?.enabled).toBe(false)
+            expect(await montage.setGroupEnabled('temporal', false, 'd')).toBe(false)
+            expect(await montage.setGroupEnabled('midline', false)).toBe(true)
+            expect(channelNames(montage)).toEqual(['fp1-f7', 'f7-t7'])
+            expect(await montage.setGroupEnabled('temporal', true)).toBe(true)
+            expect(channelNames(montage)).toEqual(['fp1-f7', 'f7-t7', 'fp2-f8', 'f8-t8'])
+            expect(await montage.resetGroups()).toBe(true)
+            expect(channelNames(montage)).toEqual(['fp1-f7', 'f7-t7', 'fz-cz', 'fp2-f8', 'f8-t8'])
+            expect(await montage.resetGroups()).toBe(false)
+        })
+
+        it('should lay a rebuilt montage out with the spacing it was last given', async () => {
+            const { calculateSignalOffsets } = await import('../../src/util/signal')
+            const montage = build()
+            montage.setChannelLayout({ channelSpacing: 2, groupSpacing: 3 })
+            ;(calculateSignalOffsets as ReturnType<typeof vi.fn>).mockClear()
+            await montage.setSideOrder('right')
+            expect(calculateSignalOffsets).toHaveBeenCalledWith(montage.channels, expect.objectContaining({
+                channelSpacing: 2, groupSpacing: 3, layout: [2, 1, 2],
+            }))
+        })
+
+        it('should refuse a group the template does not place', async () => {
+            const montage = build()
+            expect(await montage.setGroupEnabled('nothing', false)).toBe(false)
+            expect(montage.service.remapChannels).not.toHaveBeenCalled()
+        })
+
+        it('should keep its channels and state when the worker refuses the remap', async () => {
+            const montage = build()
+            const config = montage.config
+            const channels = [...montage.channels]
+            ;(montage.service.remapChannels as ReturnType<typeof vi.fn>).mockResolvedValue(false)
+            expect(await montage.setSideOrder('right')).toBe(false)
+            expect(montage.sideOrder).toBe('left')
+            expect(await montage.setGroupEnabled('midline', false)).toBe(false)
+            expect(montage.groups.every(g => g.enabled)).toBe(true)
+            expect(montage.config).toBe(config)
+            expect(montage.channels).toEqual(channels)
+        })
+
+        it('should have no groups and rebuild nothing when built from a flat template', async () => {
+            const flat = { channels: [chan('fz-cz', 'z')], layout: [1], reference: { common: false } }
+            const montage = new GroupedTestMontage('M', mockRecording, mockSetup, flat)
+            expect(montage.groups).toEqual([])
+            expect(await montage.setGroupEnabled('midline', false)).toBe(false)
+            expect(await montage.setSideOrder('right')).toBe(false)
+            expect(montage.sideOrder).toBe('right')
+            expect(montage.service.remapChannels).not.toHaveBeenCalled()
+        })
+
+        it('should refuse a grouped template not resolved against its base', () => {
+            const montage = new GroupedTestMontage('M', mockRecording, mockSetup, { base: 'lon', layout: ['x'] })
+            expect(montage.config).toBeNull()
+            expect(Log.error).toHaveBeenCalled()
+            expect(montage.service.setupWorker).not.toHaveBeenCalled()
         })
     })
 

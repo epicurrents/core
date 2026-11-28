@@ -329,6 +329,34 @@ describe('MontageService started on demand', () => {
         expect(FakeWorker.instances).toHaveLength(1)
     })
 
+    it('remaps nothing in a worker it has not started, and starts the next one with the new config', async () => {
+        const service = await setUp()
+        montage.config = { layout: [2] }
+        expect(await service.remapChannels()).toBe(true)
+        expect(FakeWorker.instances).toHaveLength(0)
+        await service.getSignals([0, 1])
+        expect(FakeWorker.instances[0].posted[0].config).toEqual({ layout: [2] })
+        expect(actions(FakeWorker.instances[0])).not.toContain('map-channels')
+    })
+
+    it('gives a running worker the new config', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1])
+        montage.config = { layout: [3] }
+        expect(await service.remapChannels()).toBe(true)
+        const worker = FakeWorker.instances[0]
+        expect(FakeWorker.instances).toHaveLength(1)
+        const remap = worker.posted.find(m => m.action === 'map-channels')
+        expect(remap?.config).toEqual({ layout: [3] })
+    })
+
+    it('refuses to remap while montages precache their signals', async () => {
+        modules.eeg = { precacheMontages: 1 }
+        const service = new MontageService(montage, manager)
+        expect(await service.remapChannels()).toBe(false)
+        expect(actions(FakeWorker.instances[0])).not.toContain('map-channels')
+    })
+
     it('uses the worker the runtime registers for montages', async () => {
         const registered = vi.fn(() => new FakeWorker() as unknown as Worker)
         ;(globalThis as any).window.__EPICURRENTS__.RUNTIME.WORKERS.set('montage', registered)

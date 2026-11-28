@@ -1418,6 +1418,11 @@ export default abstract class GenericBiosignalResource extends GenericResource i
                 this._activeMontage?.onPropertyChange('channels', () => {
                     this.dispatchPropertyChangeEvent('channels', this.channels, this.channels)
                 }, this.id)
+                // A montage rebuilt from its groups has new channels and a new layout, which a view sets up the way
+                // it sets up a montage it switches to, so the rebuild is announced as the active montage again.
+                this._activeMontage?.onPropertyChange('groups', () => {
+                    this.dispatchPropertyChangeEvent('activeMontage', this.activeMontage, this.activeMontage)
+                }, this.id)
                 // Update filter settings in case they have changed since this montage was created/active.
                 await this._activeMontage?.updateFilters()
                 this.dispatchPropertyChangeEvent('activeMontage', this.activeMontage, prevMontage) // TODO: Deprecated.

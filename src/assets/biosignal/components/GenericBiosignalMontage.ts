@@ -8,8 +8,11 @@
 import { Log } from 'scoped-event-log'
 import type {
     BiosignalFilters,
+    BiosignalLaterality,
     BiosignalMontage,
+    BiosignalMontageGroupedTemplate,
     BiosignalMontageReferenceSignal,
+    BiosignalMontageSideOrder,
     BiosignalMontageTemplate,
     BiosignalResource,
     BiosignalSetup,
@@ -42,6 +45,7 @@ import {
     mapMontageChannels,
     shouldDisplayChannel,
 } from '#util/signal'
+import { expandMontageTemplate, isGroupedTemplate, listMontageGroups } from '#util/montage'
 import { NUMERIC_ERROR_VALUE } from '#util/constants'
 import GenericAsset from '#assets/GenericAsset'
 import MontageService from '../service/MontageService'
@@ -67,6 +71,11 @@ const SCOPE = 'GenericBiosignalMontage'
 
 export default abstract class GenericBiosignalMontage extends GenericAsset implements BiosignalMontage {
     protected _channels: MontageChannel[] = []
+    /**
+     * Spacing of the last channel layout given with `setChannelLayout`, without its layout and group heights, so that
+     * a montage rebuilt from its groups is laid out as it was.
+     */
+    protected _channelLayout: ConfigChannelLayout | null = null
     protected _cachedSignals = {
         start: 0,
         end: 0,
@@ -74,12 +83,19 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     } as SignalCachePart
     protected _cacheParts = [] as SignalCachePart[]
     protected _config: BiosignalMontageTemplate | null =  null
+    /** Groups of a grouped template hidden from the montage. */
+    protected _disabledGroups = [] as { laterality: BiosignalLaterality, name: string }[]
     protected _filters = {
         bandreject: [],
         highpass: 0,
         lowpass: 0,
         notch: 0,
     } as BiosignalFilters
+    /**
+     * The grouped template the montage was built from, resolved against its base; `_config` holds its expansion. Null
+     * for a montage built from a flat template.
+     */
+    protected _groupedTemplate: BiosignalMontageGroupedTemplate | null = null
     protected _highlights = new Map<string, unknown>()
     protected _applyToMontage: boolean = false
     protected _label: string
@@ -90,6 +106,7 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     protected _sensitivity: number | null = null
     protected _service: MontageService
     protected _setup: BiosignalSetup
+    protected _sideOrder: BiosignalMontageSideOrder = 'left'
     protected _timebaseUnit: string | null = null
     protected _trends = new Map<string, BiosignalTrend>()
 
@@ -97,7 +114,7 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         name: string,
         recording: BiosignalResource,
         setup: BiosignalSetup,
-        template?: BiosignalMontageTemplate,
+        template?: BiosignalMontageTemplate | BiosignalMontageGroupedTemplate,
         manager?: MemoryManager,
         config?: ConfigBiosignalMontage,
     ) {
@@ -106,6 +123,7 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         this._recording = recording
         this._setup = setup
         this._service = new MontageService(this, manager, config?.overrideWorker)
+        this._sideOrder = config?.sideOrder === 'right' ? 'right' : 'left'
         if (template) {
             this.setupChannels(template)
         }
@@ -167,6 +185,15 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         }
         this._setPropertyValue('filters', this._filters)
     }
+    get groups () {
+        if (!this._groupedTemplate) {
+            return []
+        }
+        return listMontageGroups(this._groupedTemplate, {
+            disabledGroups: this._disabledGroups,
+            sideOrder: this._sideOrder,
+        })
+    }
     get hasCommonReference () {
         return this._reference?.common || false
     }
@@ -226,6 +253,9 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         }
         this._setPropertyValue('sensitivity', value)
     }
+    get sideOrder () {
+        return this._sideOrder
+    }
     get timebaseUnit () {
         return this._timebaseUnit
     }
@@ -246,6 +276,50 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     ///////////////////////////////////////////////////
     //                   METHODS                     //
     ///////////////////////////////////////////////////
+
+    /** Expand the grouped template into `_config` with the montage's side order and hidden groups. */
+    protected _expandGroups () {
+        if (this._groupedTemplate) {
+            this._config = expandMontageTemplate(this._groupedTemplate, {
+                disabledGroups: this._disabledGroups,
+                sideOrder: this._sideOrder,
+            })
+        }
+    }
+
+    /**
+     * Rebuild a montage built from a grouped template once its side order or its hidden groups have changed. The
+     * worker is remapped before the channels on this thread, so that a read the new channels prompt is answered with
+     * them. A concrete montage implements `mapChannels` by setting `channels`, which announces the change.
+     * @param restore - Puts the previous side order and hidden groups back if the worker refuses the remap.
+     * @returns True if the montage was rebuilt.
+     */
+    protected async _rebuildGroups (restore: () => void) {
+        const previous = this._config
+        this._expandGroups()
+        if (!(await this._service.remapChannels())) {
+            restore()
+            this._config = previous
+            return false
+        }
+        // A copy, because setting an array property replaces the contents of the array it holds.
+        const discarded = [...this._channels]
+        this._cachedSignals = { start: 0, end: 0, signals: [] }
+        this._cacheParts = []
+        this.mapChannels()
+        if (this._channelLayout) {
+            // Mapping lays the channels out with the module's spacing; a host that gave the montage its own gets it
+            // back.
+            this.setChannelLayout({ ...this._channelLayout })
+        }
+        for (const chan of discarded) {
+            if (!this._channels.includes(chan)) {
+                chan.removeAllEventListeners()
+            }
+        }
+        await this.updateFilters()
+        return true
+    }
 
     addHighlightContext (name: string, context: unknown) {
         if (this._highlights.has(name)) {
@@ -505,6 +579,20 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     resetChannels(): void {
     }
 
+    async resetGroups () {
+        if (!this._groupedTemplate || !this._disabledGroups.length) {
+            return false
+        }
+        const previous = this._disabledGroups
+        const groups = this.groups
+        this._disabledGroups = []
+        if (!(await this._rebuildGroups(() => { this._disabledGroups = previous }))) {
+            return false
+        }
+        this.dispatchPropertyChangeEvent('groups', this.groups, groups)
+        return true
+    }
+
     async resetSignalCache () {
         await this.releaseBuffers()
         this._cachedSignals = {
@@ -535,6 +623,10 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     }
 
     setChannelLayout (config?: ConfigChannelLayout) {
+        if (config) {
+            const { groupHeights: _heights, layout: _layout, ...spacing } = config
+            this._channelLayout = spacing
+        }
         if (config && !config.layout?.length) {
             // Respect saved layout if new one is not given. Group heights index the layout's groups, so they come
             // with it; a caller passing a layout of its own passes heights for it too.
@@ -542,6 +634,36 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
             config.groupHeights ??= this._config?.groupHeights
         }
         calculateSignalOffsets(this._channels, config)
+    }
+
+    async setGroupEnabled (name: string, enabled: boolean, laterality?: 's' | 'd') {
+        if (!this._groupedTemplate) {
+            Log.warn(`Montage '${this.name}' was not built from a grouped template and has no groups to show.`, SCOPE)
+            return false
+        }
+        const groups = this.groups
+        const targets = groups.filter(g => g.name === name && (!laterality || g.laterality === laterality))
+        if (!targets.length) {
+            const side = laterality ? ` on side '${laterality}'` : ''
+            Log.warn(`Montage '${this.name}' places no group '${name}'${side}.`, SCOPE)
+            return false
+        }
+        const changed = targets.filter(g => g.enabled !== enabled)
+        if (!changed.length) {
+            return false
+        }
+        const previous = this._disabledGroups
+        const isTarget = (g: { laterality: BiosignalLaterality, name: string }) => {
+            return changed.some(t => t.name === g.name && t.laterality === g.laterality)
+        }
+        this._disabledGroups = enabled
+                             ? previous.filter(g => !isTarget(g))
+                             : [...previous, ...changed.map(g => ({ laterality: g.laterality, name: g.name }))]
+        if (!(await this._rebuildGroups(() => { this._disabledGroups = previous }))) {
+            return false
+        }
+        this.dispatchPropertyChangeEvent('groups', this.groups, groups)
+        return true
     }
 
     setInterruptions (interruptions: SignalInterruptionMap) {
@@ -575,8 +697,42 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         return this.updateFilters()
     }
 
-    setupChannels (config: BiosignalMontageTemplate) {
-        this._config = config
+    async setSideOrder (order: BiosignalMontageSideOrder) {
+        if (order !== 'left' && order !== 'right') {
+            Log.error(`Invalid side order '${String(order)}'; must be 'left' or 'right'.`, SCOPE)
+            return false
+        }
+        if (order === this._sideOrder) {
+            return false
+        }
+        const previous = this._sideOrder
+        const groups = this.groups
+        this._sideOrder = order
+        if (this._groupedTemplate && !(await this._rebuildGroups(() => { this._sideOrder = previous }))) {
+            return false
+        }
+        this.dispatchPropertyChangeEvent('sideOrder', order, previous)
+        if (this._groupedTemplate) {
+            this.dispatchPropertyChangeEvent('groups', this.groups, groups)
+        }
+        return !!this._groupedTemplate
+    }
+
+    setupChannels (config: BiosignalMontageTemplate | BiosignalMontageGroupedTemplate) {
+        if (isGroupedTemplate(config)) {
+            if (!Array.isArray(config.groups)) {
+                Log.error(`Grouped template of montage '${this.name}' must be resolved against its base first.`, SCOPE)
+                return
+            }
+            this._groupedTemplate = config
+            this._expandGroups()
+        } else {
+            this._groupedTemplate = null
+            this._config = config
+        }
+        if (!this._config) {
+            return
+        }
         // Save reference information.
         this._reference = this._config.reference?.common ? {
             common: true,

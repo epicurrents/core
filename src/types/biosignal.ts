@@ -803,6 +803,11 @@ export interface BiosignalMontage extends BaseAsset {
     config: unknown
     /** Default signal filters. */
     filters: BiosignalFilters
+    /**
+     * Channel groups of a montage built from a grouped template, in display order, shown or not; empty for a montage
+     * built from a flat template.
+     */
+    groups: BiosignalMontageGroup[]
     /** Does this recording use common reference for signals. */
     hasCommonReference: boolean
     /** Named highlight contexts attached to this montage. */
@@ -844,6 +849,8 @@ export interface BiosignalMontage extends BaseAsset {
     /** ID of the service of this montage. */
     serviceId: string
     setup: BiosignalSetup
+    /** The side whose channels a montage built from a grouped template shows first. */
+    sideOrder: BiosignalMontageSideOrder
     /**
      * Montage-level override for the recording's timebase unit. When null, the recording default is
      * used. Montages whose layout assumes constant sec/page geometry set this to `'sec'` so
@@ -937,6 +944,11 @@ export interface BiosignalMontage extends BaseAsset {
      */
     resetChannels (): void
     /**
+     * Show every group the template of the montage places, undoing {@link setGroupEnabled}.
+     * @returns Promise that resolves as true if the montage was rebuilt, false if it was not.
+     */
+    resetGroups (): Promise<boolean>
+    /**
      * Remove all cached signals from this montage, also releasing any reserved buffers.
      */
     resetSignalCache (): void
@@ -950,6 +962,16 @@ export interface BiosignalMontage extends BaseAsset {
      * @param config - Optional configuration (will use default if omitted).
      */
     setChannelLayout (config: ConfigChannelLayout): void
+    /**
+     * Show or hide a channel group of a montage built from a grouped template, rebuilding its channels. Only a group
+     * the template places can be shown. The choice lasts as long as the montage.
+     * @param name - Name of the group, or of the homologous pair.
+     * @param enabled - Show the group (true) or hide it (false).
+     * @param laterality - Side of the pair to show or hide; both sides of a pair if omitted.
+     * @returns Promise that resolves as true if the montage was rebuilt, false if nothing changed or the change was
+     *          refused.
+     */
+    setGroupEnabled (name: string, enabled: boolean, laterality?: 's' | 'd'): Promise<boolean>
     /**
      * Set the recording interruptions to use when calculating this montage. Information will be relayed to the service
      * responsible for signal processing.
@@ -981,10 +1003,18 @@ export interface BiosignalMontage extends BaseAsset {
      */
     setNotchFilter (value: number, target?: string | number): Promise<SetFiltersResponse>
     /**
-     * Set up channels in this montage according to the provided template configuration.
+     * Set the side whose channels a montage built from a grouped template shows first, rebuilding its channels.
+     * @param order - The side to show first.
+     * @returns Promise that resolves as true if the montage was rebuilt, false if nothing changed or the change was
+     *          refused.
+     */
+    setSideOrder (order: BiosignalMontageSideOrder): Promise<boolean>
+    /**
+     * Set up channels in this montage according to the provided template configuration. A grouped template is
+     * expanded into channels and a layout in the montage's side order; it must already be resolved against its base.
      * @param config - Configuration for the channels in this montage.
      */
-    setupChannels (config: BiosignalMontageTemplate): void
+    setupChannels (config: BiosignalMontageTemplate | BiosignalMontageGroupedTemplate): void
     /**
      * Set up a data service using a signal data cache as input for the service.
      * @param cache - The source data cache to use as input.
@@ -1052,6 +1082,91 @@ export interface BiosignalCascadeMontage extends BiosignalMontage {
 }
 
 /**
+ * A channel group of a montage built from a {@link BiosignalMontageGroupedTemplate}, as the montage presents it for
+ * showing and hiding groups.
+ */
+export type BiosignalMontageGroup = {
+    /** Is the group shown in the montage. */
+    enabled: boolean
+    /** Label of the group; its name if the template gives none. */
+    label: string
+    /** Side of the head the group lies on; empty for a group with no side. */
+    laterality: BiosignalLaterality
+    /** Name of the group, shared by the left and the right group of a homologous pair. */
+    name: string
+}
+/**
+ * A group of channel derivations in a {@link BiosignalMontageGroupedTemplate}.
+ *
+ * The channels of a group are written in the order they are shown when the left side comes first, and those of a group
+ * crossing the midline from left to right. A left and a right group sharing a name form a homologous pair of chains:
+ * channel *i* of one is the contralateral channel of channel *i* of the other.
+ */
+export type BiosignalMontageGroupTemplate = {
+    /** Channel derivations of the group in display order. */
+    channels: BiosignalChannelTemplate[]
+    /**
+     * The group is one chain crossing the midline from left to right, such as a transverse row. When the right side
+     * comes first the chain is shown from right to left: its derivations in reverse order, each with its active and
+     * reference electrode swapped, which inverts the polarity of the trace. Each derivation must have one active and
+     * one reference electrode, and a name and label of the form `A-B`. Requires `laterality: 'z'`.
+     */
+    crossing?: true
+    /** Relative height of each channel of the group (default 1). */
+    height?: number
+    /** Label of the group in a list of the montage's groups; defaults to the name. */
+    label?: string
+    /** Side of the head the group lies on: `s` left, `d` right, `z` midline, or empty for a group with no side. */
+    laterality: BiosignalLaterality
+    /** Name of the group; unique within the template except for the left and the right group of a pair. */
+    name: string
+}
+/**
+ * Template for a montage built of named groups of channel derivations, from which the montage's channel order, layout
+ * and pairing of homologous channels are derived in the side order the reader has chosen. A template either declares
+ * its groups or names a `base` template and selects groups of it in its `layout`.
+ */
+export type BiosignalMontageGroupedTemplate = Omit<BiosignalMontageTemplate, 'channels' | 'groupHeights' | 'layout'> & {
+    /**
+     * Name of the template in the same setup whose groups this one is built of. The base declares its groups; a base
+     * that names a base of its own is refused. Resolving the template copies the base's groups into `groups` and keeps
+     * this name, which makes the layout the montage's selection.
+     */
+    base?: string
+    /**
+     * Groups of the template; required without `base`, and filled from the base when a template with one is
+     * resolved.
+     */
+    groups?: BiosignalMontageGroupTemplate[]
+    /**
+     * How the two groups of a homologous pair are shown where a layout entry places both: `blocks` shows one group
+     * after the other, `alternate` interleaves their channels into one group (Fp1, Fp2, F3, F4, ...). Default `blocks`;
+     * a template with a `base` takes the base's unless it sets its own.
+     */
+    homologous?: 'alternate' | 'blocks'
+    /**
+     * Groups in display order. Without `base`, a group the layout leaves out is appended in declaration order, and a
+     * template with no layout shows every group in declaration order. With `base` the layout is the selection and is
+     * required. A group whose channels are all of the `meta` modality is never shown and needs no place in it.
+     */
+    layout?: BiosignalMontageLayoutEntry[]
+}
+/**
+ * One entry of a grouped montage layout. A name places the named group, or both groups of a homologous pair in the
+ * active side order. An object can place one group of a pair on its own, which is how other groups, such as a midline
+ * chain, are put between the two sides. At most one of `laterality`, `primary` and `secondary` may be set.
+ */
+export type BiosignalMontageLayoutEntry = string | {
+    /** Place only the group on this side, whichever side comes first. */
+    laterality?: 's' | 'd'
+    /** Name of the group or the pair to place. */
+    name: string
+    /** Place only the group of the pair on the side that comes first. */
+    primary?: true
+    /** Place only the group of the pair on the side that comes second. */
+    secondary?: true
+}
+/**
  * Montage reference signal definition.
  */
 export type BiosignalMontageReferenceSignal = {
@@ -1107,6 +1222,14 @@ export interface BiosignalMontageService extends AssetService {
      * Map montage channels in the web worker using the montage config.
      */
     mapChannels (): Promise<void>
+    /**
+     * Give the worker the montage's current channel config after the montage has changed its config. A worker not
+     * running is given the config when it next starts, so nothing is sent. Channel filters are not sent; the montage
+     * updates them once its own channels have been mapped. Refused while montages precache their signals, because the
+     * output buffer is laid out for the channels the montage was set up with.
+     * @returns Promise that resolves as true if the worker holds the new channels, false if the remap was refused.
+     */
+    remapChannels (): Promise<boolean>
     /**
      * Shut the worker down if the service starts it on demand. What the service was set up with is kept, and the next
      * request that needs a worker starts a new one and sets it up again, filters included.
@@ -1227,8 +1350,14 @@ export interface BiosignalTrendService {
     }
 }
 /**
+ * The side of the head whose channels a montage built from a grouped template shows first: `left` follows the ACNS
+ * standard, `right` places the right side first.
+ */
+export type BiosignalMontageSideOrder = 'left' | 'right'
+/**
  * Template for constructing a biosignal montage.
- * Any setup configuration JSONs should follow this template when defining montages.
+ * Any setup configuration JSONs should follow this template when defining montages. A montage can instead be built
+ * from named groups of channels, with a {@link BiosignalMontageGroupedTemplate}.
  */
 export type BiosignalMontageTemplate = {
     /**

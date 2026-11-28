@@ -69,6 +69,12 @@ import {
     trendEpochRange,
 } from './signal'
 import {
+    expandMontageTemplate,
+    isGroupedTemplate,
+    listMontageGroups,
+    resolveMontageTemplate,
+} from './montage'
+import {
     inlineWorker,
     returnFailure,
     returnSuccess,
@@ -118,6 +124,7 @@ export {
     deepClone,
     deepEqual,
     enumerate,
+    expandMontageTemplate,
     fftAnalysis,
     filterSignal,
     floatsAreEqual,
@@ -132,7 +139,9 @@ export {
     interpolateSignalValues,
     isContinuousSignal,
     isEmptyObject,
+    isGroupedTemplate,
     lastFractOnlyIfSignificant,
+    listMontageGroups,
     mapMontageChannels,
     mapSignalsToSamplingRates,
     modifyStudyContext,
@@ -142,6 +151,7 @@ export {
     partsNotCached,
     RelayLogMessage,
     resampleSignal,
+    resolveMontageTemplate,
     resolveTrendEpochLength,
     resolveTrendEpochStep,
     returnFailure,

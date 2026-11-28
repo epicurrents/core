@@ -659,6 +659,28 @@ describe('GenericBiosignalResource', () => {
         })
     })
 
+    describe('setActiveMontage', () => {
+        it('should announce the active montage again when its groups are rebuilt', async () => {
+            const resource = new TestBiosignalResource('Test', 'eeg')
+            const handlers = new Map<string, () => void>()
+            const montage = {
+                name: 'grouped',
+                onPropertyChange: vi.fn((property: string, handler: () => void) => {
+                    handlers.set(property, handler)
+                }),
+                removeAllEventListeners: vi.fn(),
+                stopCachingSignals: vi.fn(),
+                updateFilters: vi.fn().mockResolvedValue({ success: true }),
+            } as any
+            resource.montages = [montage]
+            await resource.setActiveMontage('grouped')
+            expect(handlers.has('groups')).toBe(true)
+            const dispatch = vi.spyOn(resource, 'dispatchPropertyChangeEvent')
+            handlers.get('groups')!()
+            expect(dispatch).toHaveBeenCalledWith('activeMontage', montage, montage)
+        })
+    })
+
     describe('recordMontage', () => {
         it('should set and get record montage', () => {
             const resource = new TestBiosignalResource('Test', 'eeg')

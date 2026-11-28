@@ -12,6 +12,7 @@ import {
     BiosignalChannelDerivationTemplate,
     BiosignalChannelTemplate,
     BiosignalFilterType,
+    BiosignalMontageSideOrder,
     SetupChannel,
 } from './biosignal'
 import { MediaDataset } from './dataset'
@@ -457,6 +458,8 @@ export type ConfigBiosignalMontage = {
     label?: string
     /** Name of a override worker to use for ontage processing. */
     overrideWorker?: string
+    /** The side whose channels a montage built from a grouped template shows first (default `left`). */
+    sideOrder?: BiosignalMontageSideOrder
     /** Skip setups in parent classes (setup must be performed in the final extending class). */
     skipSetup?: true
 }

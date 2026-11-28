@@ -456,6 +456,32 @@ export default class MontageService extends GenericService implements BiosignalM
         return channels.promise as Promise<void>
     }
 
+    async remapChannels (): Promise<boolean> {
+        if (precachesMontages()) {
+            Log.error(
+                `Cannot remap the channels of montage '${this.name}' while montages precache their signals.`,
+            SCOPE)
+            return false
+        }
+        // A worker that is not running is set up from the montage's current config when it next starts. One being
+        // stopped is waited for, since the next start replays the setup with the new config.
+        if (this._stopping) {
+            await this._stopping.catch(() => undefined)
+        }
+        if (this._deferred && !this._starting) {
+            return true
+        }
+        await this._start(false)
+        const mapped = this._commissionWorker(
+            'map-channels',
+            new Map<string, unknown>([
+                ['config', this._plain(this._montage.config)]
+            ])
+        )
+        await mapped.promise
+        return true
+    }
+
     setInterruptions (interruptions: SignalInterruptionMap) {
         if (this._createWorker) {
             // Recorded with a worker running too: the worker started after a release is given the newest ones.
