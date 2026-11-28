@@ -1277,9 +1277,10 @@ export const mapMontageChannels = (
         return newChan
     }
     /**
-     * Helper method for converting biosignal channel properties into montage channels.
+     * Helper method for converting biosignal channel properties into montage channels. The result is a list whatever
+     * the number of channels, since a montage of one channel is still a list of channels.
      */
-    const convertToMontageChannel = (...channels: BiosignalChannelProperties[]): MontageChannel | MontageChannel[] => {
+    const convertToMontageChannel = (...channels: BiosignalChannelProperties[]): MontageChannel[] => {
         const montageChannels = channels.map(c => { return {...c, contralateralChannel: null } }) as MontageChannel[]
         for (let i=0; i<montageChannels.length; i++) {
             const contralateral = montageChannels.find(
@@ -1287,7 +1288,7 @@ export const mapMontageChannels = (
             ) || null
             montageChannels[i].contralateralChannel = contralateral
         }
-        return montageChannels.length === 1 ? montageChannels[0] : montageChannels
+        return montageChannels
     }
     // Check that we have a valid setup.
     if (!setup) {
@@ -1315,7 +1316,7 @@ export const mapMontageChannels = (
         }
         calculateSignalOffsets(channels)
         // Find contralateral channels and convert into montage channel type.
-        return convertToMontageChannel(...channels) as MontageChannel[]
+        return convertToMontageChannel(...channels)
     } else {
         // This method makes alterations to the configuration object so clone it to avoid side effects.
         const configClone = deepClone(config)
@@ -1590,7 +1591,7 @@ export const mapMontageChannels = (
         },
         sfx
     )
-    return convertToMontageChannel(...channels) as MontageChannel[]
+    return convertToMontageChannel(...channels)
 }
 
 /**

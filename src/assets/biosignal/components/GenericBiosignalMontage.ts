@@ -45,7 +45,13 @@ import {
     mapMontageChannels,
     shouldDisplayChannel,
 } from '#util/signal'
-import { expandMontageTemplate, isGroupedTemplate, listMontageGroups } from '#util/montage'
+import {
+    expandMontageTemplate,
+    isGroupedTemplate,
+    listAverageElectrodes,
+    listMontageGroups,
+    resolveMontageReferences,
+} from '#util/montage'
 import { NUMERIC_ERROR_VALUE } from '#util/constants'
 import GenericAsset from '#assets/GenericAsset'
 import MontageService from '../service/MontageService'
@@ -70,6 +76,8 @@ const CONFIG_SCHEMA = {
 const SCOPE = 'GenericBiosignalMontage'
 
 export default abstract class GenericBiosignalMontage extends GenericAsset implements BiosignalMontage {
+    /** Electrodes left out of the common average at run time. */
+    protected _averageExclusions = [] as string[]
     protected _channels: MontageChannel[] = []
     /**
      * Spacing of the last channel layout given with `setChannelLayout`, without its layout and group heights, so that
@@ -82,9 +90,15 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         signals: []
     } as SignalCachePart
     protected _cacheParts = [] as SignalCachePart[]
+    /** The flat template the montage is set up with, every reference resolved into electrodes. */
     protected _config: BiosignalMontageTemplate | null =  null
     /** Groups of a grouped template hidden from the montage. */
     protected _disabledGroups = [] as { laterality: BiosignalLaterality, name: string }[]
+    /**
+     * The flat template before its references are resolved: the one the montage was built from, or the expansion of
+     * its grouped template.
+     */
+    protected _expandedTemplate: BiosignalMontageTemplate | null = null
     protected _filters = {
         bandreject: [],
         highpass: 0,
@@ -92,8 +106,8 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         notch: 0,
     } as BiosignalFilters
     /**
-     * The grouped template the montage was built from, resolved against its base; `_config` holds its expansion. Null
-     * for a montage built from a flat template.
+     * The grouped template the montage was built from, resolved against its base; `_expandedTemplate` holds its
+     * expansion. Null for a montage built from a flat template.
      */
     protected _groupedTemplate: BiosignalMontageGroupedTemplate | null = null
     protected _highlights = new Map<string, unknown>()
@@ -133,6 +147,15 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     }
     set applyToMontage (value: boolean) {
         this._setPropertyValue('applyToMontage', value)
+    }
+    get averageElectrodes () {
+        if (!this._expandedTemplate) {
+            return []
+        }
+        return listAverageElectrodes(this._expandedTemplate).filter(e => !this._averageExclusions.includes(e))
+    }
+    get averageExclusions () {
+        return [...this._averageExclusions]
     }
     get cacheStatus ()  {
         return this._cachedSignals
@@ -277,29 +300,39 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     //                   METHODS                     //
     ///////////////////////////////////////////////////
 
-    /** Expand the grouped template into `_config` with the montage's side order and hidden groups. */
-    protected _expandGroups () {
+    /**
+     * Build `_config` from the montage's template: a grouped template is expanded with the montage's side order and
+     * hidden groups, and the references of the result are resolved with the montage's average exclusions.
+     */
+    protected _buildConfig () {
         if (this._groupedTemplate) {
-            this._config = expandMontageTemplate(this._groupedTemplate, {
+            this._expandedTemplate = expandMontageTemplate(this._groupedTemplate, {
                 disabledGroups: this._disabledGroups,
                 sideOrder: this._sideOrder,
             })
         }
+        this._config = this._expandedTemplate
+                     ? resolveMontageReferences(this._expandedTemplate, {
+                           excludeFromAverage: this._averageExclusions,
+                       })
+                     : null
     }
 
     /**
-     * Rebuild a montage built from a grouped template once its side order or its hidden groups have changed. The
+     * Rebuild the montage's channels once its side order, hidden groups or average exclusions have changed. The
      * worker is remapped before the channels on this thread, so that a read the new channels prompt is answered with
      * them. A concrete montage implements `mapChannels` by setting `channels`, which announces the change.
-     * @param restore - Puts the previous side order and hidden groups back if the worker refuses the remap.
+     * @param restore - Puts the previous state back if the worker refuses the remap.
      * @returns True if the montage was rebuilt.
      */
-    protected async _rebuildGroups (restore: () => void) {
+    protected async _rebuildChannels (restore: () => void) {
         const previous = this._config
-        this._expandGroups()
+        const previousExpanded = this._expandedTemplate
+        this._buildConfig()
         if (!(await this._service.remapChannels())) {
             restore()
             this._config = previous
+            this._expandedTemplate = previousExpanded
             return false
         }
         // A copy, because setting an array property replaces the contents of the array it holds.
@@ -319,6 +352,16 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         }
         await this.updateFilters()
         return true
+    }
+
+    /** Save the reference information of the montage's config. */
+    protected _updateReference () {
+        this._reference = this._config?.reference?.common ? {
+            common: true,
+            description: this._config.reference?.description || 'unknown',
+            label: this._config.reference?.label || '',
+            type: this._config.reference?.type || 'unknown',
+        } : null
     }
 
     addHighlightContext (name: string, context: unknown) {
@@ -586,7 +629,7 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         const previous = this._disabledGroups
         const groups = this.groups
         this._disabledGroups = []
-        if (!(await this._rebuildGroups(() => { this._disabledGroups = previous }))) {
+        if (!(await this._rebuildChannels(() => { this._disabledGroups = previous }))) {
             return false
         }
         this.dispatchPropertyChangeEvent('groups', this.groups, groups)
@@ -659,7 +702,7 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         this._disabledGroups = enabled
                              ? previous.filter(g => !isTarget(g))
                              : [...previous, ...changed.map(g => ({ laterality: g.laterality, name: g.name }))]
-        if (!(await this._rebuildGroups(() => { this._disabledGroups = previous }))) {
+        if (!(await this._rebuildChannels(() => { this._disabledGroups = previous }))) {
             return false
         }
         this.dispatchPropertyChangeEvent('groups', this.groups, groups)
@@ -668,6 +711,29 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
 
     setInterruptions (interruptions: SignalInterruptionMap) {
         this._service.setInterruptions(interruptions)
+    }
+
+    async setAverageExclusions (electrodes: string[]) {
+        if (!Array.isArray(electrodes) || electrodes.some(e => typeof e !== 'string')) {
+            Log.error(`Average exclusions of montage '${this.name}' must be a list of electrode names.`, SCOPE)
+            return false
+        }
+        const average = this._expandedTemplate ? listAverageElectrodes(this._expandedTemplate) : []
+        if (!average.length) {
+            Log.warn(`Montage '${this.name}' has no channel referenced to a common average.`, SCOPE)
+            return false
+        }
+        const next = [...new Set(electrodes)].filter(e => average.includes(e))
+        const previous = this._averageExclusions
+        if (next.length === previous.length && next.every(e => previous.includes(e))) {
+            return false
+        }
+        this._averageExclusions = next
+        if (!(await this._rebuildChannels(() => { this._averageExclusions = previous }))) {
+            return false
+        }
+        this.dispatchPropertyChangeEvent('averageExclusions', [...next], [...previous])
+        return true
     }
 
     async setHighpassFilter (value: number, target?: string | number) {
@@ -708,7 +774,7 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         const previous = this._sideOrder
         const groups = this.groups
         this._sideOrder = order
-        if (this._groupedTemplate && !(await this._rebuildGroups(() => { this._sideOrder = previous }))) {
+        if (this._groupedTemplate && !(await this._rebuildChannels(() => { this._sideOrder = previous }))) {
             return false
         }
         this.dispatchPropertyChangeEvent('sideOrder', order, previous)
@@ -718,6 +784,44 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         return !!this._groupedTemplate
     }
 
+    async setTemplate (template: BiosignalMontageTemplate | BiosignalMontageGroupedTemplate) {
+        const grouped = isGroupedTemplate(template)
+        if (grouped ? !Array.isArray(template.groups) : !Array.isArray(template?.channels)) {
+            Log.error(`Template of montage '${this.name}' is not a resolved montage template.`, SCOPE)
+            return false
+        }
+        const previous = {
+            averageExclusions: this._averageExclusions,
+            disabledGroups: this._disabledGroups,
+            expandedTemplate: this._expandedTemplate,
+            groupedTemplate: this._groupedTemplate,
+            reference: this._reference,
+        }
+        const groups = this.groups
+        this._groupedTemplate = grouped ? template : null
+        this._expandedTemplate = grouped ? null : template
+        this._disabledGroups = []
+        const restore = () => {
+            this._averageExclusions = previous.averageExclusions
+            this._disabledGroups = previous.disabledGroups
+            this._expandedTemplate = previous.expandedTemplate
+            this._groupedTemplate = previous.groupedTemplate
+            this._reference = previous.reference
+        }
+        if (!(await this._rebuildChannels(restore))) {
+            return false
+        }
+        const average = this._expandedTemplate ? listAverageElectrodes(this._expandedTemplate) : []
+        const exclusions = this._averageExclusions.filter(e => average.includes(e))
+        if (exclusions.length !== this._averageExclusions.length) {
+            // The exclusions only matter for the electrodes of the new average, so dropping the rest changes nothing.
+            this._averageExclusions = exclusions
+        }
+        this._updateReference()
+        this.dispatchPropertyChangeEvent('groups', this.groups, groups)
+        return true
+    }
+
     setupChannels (config: BiosignalMontageTemplate | BiosignalMontageGroupedTemplate) {
         if (isGroupedTemplate(config)) {
             if (!Array.isArray(config.groups)) {
@@ -725,21 +829,15 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
                 return
             }
             this._groupedTemplate = config
-            this._expandGroups()
         } else {
             this._groupedTemplate = null
-            this._config = config
+            this._expandedTemplate = config
         }
+        this._buildConfig()
         if (!this._config) {
             return
         }
-        // Save reference information.
-        this._reference = this._config.reference?.common ? {
-            common: true,
-            description: this._config.reference?.description || 'unknown',
-            label: this._config.reference?.label || '',
-            type: this._config.reference?.type || 'unknown',
-        } : null
+        this._updateReference()
         // We can prepare the worker now that montage setup is complete.
         this._service.setupWorker()
     }

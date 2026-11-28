@@ -448,6 +448,74 @@ describe('GenericBiosignalMontage', () => {
             expect(montage.service.remapChannels).not.toHaveBeenCalled()
         })
 
+        it('should resolve average references and leave electrodes out of the average at run time', async () => {
+            const avg = (name: string) => ({
+                active: name, label: name, laterality: '', modality: 'eeg', name, reference: { type: 'average' },
+                unit: 'uV',
+            })
+            const flat = { channels: [avg('fp1'), avg('fp2'), avg('cz')], layout: [3], name: 'avg', reference: null }
+            const montage = new GroupedTestMontage('M', mockRecording, mockSetup, flat)
+            const referenceOf = () => ((montage.config as any).channels as any[]).map(c => c.reference)
+            expect(montage.averageElectrodes).toEqual(['fp1', 'fp2', 'cz'])
+            expect(referenceOf()[0]).toEqual(['fp1', 'fp2', 'cz'])
+            expect(await montage.setAverageExclusions(['fp2', 'o1'])).toBe(true)
+            expect(montage.averageExclusions).toEqual(['fp2'])
+            expect(montage.averageElectrodes).toEqual(['fp1', 'cz'])
+            expect(referenceOf()).toEqual([['fp1', 'cz'], ['fp1', 'cz'], ['fp1', 'cz']])
+            expect(montage.service.remapChannels).toHaveBeenCalledTimes(1)
+            expect(await montage.setAverageExclusions(['fp2'])).toBe(false)
+            ;(montage.service.remapChannels as ReturnType<typeof vi.fn>).mockResolvedValue(false)
+            expect(await montage.setAverageExclusions([])).toBe(false)
+            expect(montage.averageExclusions).toEqual(['fp2'])
+            expect(referenceOf()[0]).toEqual(['fp1', 'cz'])
+        })
+
+        it('should keep average exclusions across a rebuild of its groups', async () => {
+            const grouped = {
+                ...GROUPED,
+                groups: GROUPED.groups.map(g => ({
+                    ...g,
+                    channels: g.channels.map(c => ({ ...c, reference: { type: 'average' } })),
+                })),
+            }
+            const montage = new GroupedTestMontage('M', mockRecording, mockSetup, grouped)
+            expect(await montage.setAverageExclusions(['fp1'])).toBe(true)
+            expect(await montage.setSideOrder('right')).toBe(true)
+            const references = ((montage.config as any).channels as any[]).map(c => c.reference)
+            expect(references.every(r => !r.includes('fp1'))).toBe(true)
+        })
+
+        it('should refuse average exclusions on a montage without an average reference', async () => {
+            const montage = build()
+            expect(montage.averageElectrodes).toEqual([])
+            expect(await montage.setAverageExclusions(['fp1'])).toBe(false)
+            expect(montage.service.remapChannels).not.toHaveBeenCalled()
+        })
+
+        it('should replace its template in place and show every group of the new one', async () => {
+            const montage = build()
+            await montage.setGroupEnabled('midline', false)
+            const flat = { channels: [chan('o1-o2', 'z')], layout: [1], name: 'flat', reference: { common: true } }
+            expect(await montage.setTemplate(flat)).toBe(true)
+            expect(channelNames(montage)).toEqual(['o1-o2'])
+            expect(montage.groups).toEqual([])
+            expect(montage.hasCommonReference).toBe(true)
+            expect(await montage.setTemplate(GROUPED)).toBe(true)
+            expect(channelNames(montage)).toEqual(['fp1-f7', 'f7-t7', 'fz-cz', 'fp2-f8', 'f8-t8'])
+            expect(montage.hasCommonReference).toBe(false)
+            expect(montage.service.setupWorker).toHaveBeenCalledTimes(1)
+        })
+
+        it('should keep its template when the new one or the remap is refused', async () => {
+            const montage = build()
+            expect(await montage.setTemplate({ base: 'lon', layout: ['x'] } as any)).toBe(false)
+            ;(montage.service.remapChannels as ReturnType<typeof vi.fn>).mockResolvedValue(false)
+            const flat = { channels: [chan('o1-o2', 'z')], layout: [1], name: 'flat', reference: null }
+            expect(await montage.setTemplate(flat as any)).toBe(false)
+            expect(channelNames(montage)).toEqual(['fp1-f7', 'f7-t7', 'fz-cz', 'fp2-f8', 'f8-t8'])
+            expect(montage.groups).toHaveLength(3)
+        })
+
         it('should refuse a grouped template not resolved against its base', () => {
             const montage = new GroupedTestMontage('M', mockRecording, mockSetup, { base: 'lon', layout: ['x'] })
             expect(montage.config).toBeNull()

@@ -189,6 +189,7 @@ const _settings = {
         maxLoadCacheSize: 1000*MB_BYTES,
         signalLoadingYieldMs: 50,
         useMemoryManager: false,
+        userMontagesBackend: '',
         userSettingsBackend: '',
     },
     interface: null,

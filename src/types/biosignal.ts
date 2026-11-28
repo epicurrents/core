@@ -795,6 +795,13 @@ export interface BiosignalMontage extends BaseAsset {
      * sensitivity / filter / sec-per-page choices stay separate from the user's regular settings.
      */
     applyToMontage: boolean
+    /**
+     * Electrodes of the montage's common average as the montage computes it, without the ones excluded with
+     * {@link setAverageExclusions}; empty for a montage with no channel referenced to the average.
+     */
+    averageElectrodes: string[]
+    /** Electrodes left out of the montage's common average for as long as the montage lasts. */
+    averageExclusions: string[]
     /** Cached signal ranges. */
     cacheStatus: SignalCachePart
     /** Configuration for each channel in this montage, null for missing channels. */
@@ -958,6 +965,15 @@ export interface BiosignalMontage extends BaseAsset {
      */
     saveSignalsToCache (newPart: SignalCachePart): void
     /**
+     * Leave electrodes out of the common average of a montage whose channels are referenced to it, rebuilding its
+     * channels; an empty list puts every electrode back. The choice lasts as long as the montage and is not part of
+     * its template, which suits an electrode that is bad in one recording.
+     * @param electrodes - Names of the electrodes to leave out.
+     * @returns Promise that resolves as true if the montage was rebuilt, false if nothing changed or the change was
+     *          refused.
+     */
+    setAverageExclusions (electrodes: string[]): Promise<boolean>
+    /**
      * Set the display layout for the channels in this montage.
      * @param config - Optional configuration (will use default if omitted).
      */
@@ -1009,6 +1025,15 @@ export interface BiosignalMontage extends BaseAsset {
      *          refused.
      */
     setSideOrder (order: BiosignalMontageSideOrder): Promise<boolean>
+    /**
+     * Replace the template of a set-up montage and rebuild its channels in place, keeping its worker. Groups hidden
+     * from the previous template are shown again, and electrodes left out of the average stay out where the new
+     * template's average has them.
+     * @param template - The new template; a grouped one must already be resolved against its base.
+     * @returns Promise that resolves as true if the montage was rebuilt, false if the template or the rebuild was
+     *          refused, in which case the montage keeps its previous template.
+     */
+    setTemplate (template: BiosignalMontageTemplate | BiosignalMontageGroupedTemplate): Promise<boolean>
     /**
      * Set up channels in this montage according to the provided template configuration. A grouped template is
      * expanded into channels and a layout in the montage's side order; it must already be resolved against its base.
@@ -1081,6 +1106,18 @@ export interface BiosignalCascadeMontage extends BiosignalMontage {
     getTimeAtRowPosition (rowIndex: number, secondsWithinRow: number): number
 }
 
+/**
+ * The common average a montage template's `average` references are resolved against.
+ */
+export type BiosignalMontageAverageReference = {
+    /**
+     * Electrodes the average is computed over, in this order. Defaults to the active electrodes of the channels
+     * referenced to the average, which suits a montage whose every averaged channel is also part of the average.
+     */
+    electrodes?: string[]
+    /** Weights of electrodes in the average by electrode name; an electrode not listed weighs 1. Must be positive. */
+    weights?: { [electrode: string]: number }
+}
 /**
  * A channel group of a montage built from a {@link BiosignalMontageGroupedTemplate}, as the montage presents it for
  * showing and hiding groups.
@@ -1166,6 +1203,22 @@ export type BiosignalMontageLayoutEntry = string | {
     /** Place only the group of the pair on the side that comes second. */
     secondary?: true
 }
+/**
+ * The reference of a channel derivation in a montage template, by electrode name. A list names the reference
+ * electrodes: an empty list is the common reference the signal was recorded against, a single electrode a bipolar
+ * derivation, and more than one the mean of their signals. An electrode may be given with a weight as
+ * `[name, weight]`, which makes the mean a weighted one; weights must be positive.
+ *
+ * The two object forms state the intent of the reference, which a montage template resolves into a list when the
+ * montage is set up (see {@link BiosignalMontageAverageReference}):
+ * - `average` references the derivation to the montage's common average, without the electrodes in `exclude`, and
+ *   without the derivation's own active electrode if `excludeActive` is set.
+ * - `local` references it to the mean of its own set of neighbouring electrodes (an individual average, such as a
+ *   Laplacian or source derivation), weighted if weights are given.
+ */
+export type BiosignalMontageReference = (string | [string, number])[]
+    | { exclude?: string[], excludeActive?: boolean, type: 'average' }
+    | { electrodes: (string | [string, number])[], type: 'local' }
 /**
  * Montage reference signal definition.
  */
@@ -1360,6 +1413,11 @@ export type BiosignalMontageSideOrder = 'left' | 'right'
  * from named groups of channels, with a {@link BiosignalMontageGroupedTemplate}.
  */
 export type BiosignalMontageTemplate = {
+    /**
+     * The common average that channels with an `average` reference (see {@link BiosignalMontageReference}) are
+     * referenced to.
+     */
+    averageReference?: BiosignalMontageAverageReference
     /**
      * Templates for channel derivations in this montage.
      */
@@ -1737,6 +1795,13 @@ export interface BiosignalResource extends DataResource {
     removeLabels (...labels: string[] | number[] | AnnotationLabel[]): AnnotationLabel[]
     removeLabels (context: PropertyChangeContext | null, ...labels: (string | number | AnnotationLabel)[]): AnnotationLabel[]
     /**
+     * Remove the montage `name` from this recording and destroy it. The recording shows its raw signals if the montage
+     * was the active one, so a caller wanting another montage in its place activates that one first.
+     * @param name - Name of the montage.
+     * @returns Promise that resolves as true if the montage was removed, false if the recording has no such montage.
+     */
+    removeMontage (name: string): Promise<boolean>
+    /**
      * Set the given montage as active.
      * @param montage - Montage index or name.
      */
@@ -2037,7 +2102,8 @@ export type CodedEventVocabulary = {
  *
  * If multiple indices are present, the channel is an average of the signals at those indices. Each channel may have a
  * weight as a second item in the array, e.g. `[0, 1]` or `[[0, 1], [2]]`. The weight will be used as a multiplier for
- * each sample value in that signal. Default weight is 1 (if omitted).
+ * each sample value in that signal. Default weight is 1 (if omitted). A reference is the weighted mean of its signals,
+ * divided by the sum of the weights; an active set is divided by the number of its signals.
  *
  * @example
  * // Single channel with index 0:
@@ -2351,7 +2417,7 @@ export interface SetupChannel extends BiosignalChannelTemplate {
 /**
  * Operation used to compute a {@link SetupDerivation}'s samples from its inputs.
  *
- * - `'linear'` (default): weighted sum of `active` minus weighted sum of `reference`.
+ * - `'linear'` (default): weighted sum of `active` minus the weighted mean of `reference`.
  *   Composes within the existing montage-derivation loop sample-by-sample, so a
  *   linear derivation can also be expressed inline on a `MontageChannel.active` /
  *   `.reference`. Declaring it at setup level is useful when the same weighted
@@ -2553,7 +2619,6 @@ export interface WorkerMontage {
         config: {
             filterPaddingSeconds: number
             exclude?: number[]
-            excludeActiveFromAvg?: boolean
             include?: number[]
         }
     ): Float32Array[]

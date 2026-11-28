@@ -1363,6 +1363,26 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return deleted
     }
 
+    async removeMontage (name: string) {
+        const montage = this._montages.find(m => m.name === name)
+        if (!montage) {
+            return false
+        }
+        if (this._activeMontage === montage) {
+            await this.setActiveMontage(null)
+        }
+        if (this._recordMontage === montage) {
+            this.recordMontage = null
+        }
+        this.montages = this._montages.filter(m => m !== montage)
+        try {
+            await montage.destroy()
+        } catch (e) {
+            Log.warn(`Destroying montage ${name} of ${this.name} failed: ${String(e)}`, SCOPE)
+        }
+        return true
+    }
+
     removeTrend (name: string): boolean {
         const trend = this._trends.get(name)
         if (!trend) {
@@ -1418,9 +1438,10 @@ export default abstract class GenericBiosignalResource extends GenericResource i
                 this._activeMontage?.onPropertyChange('channels', () => {
                     this.dispatchPropertyChangeEvent('channels', this.channels, this.channels)
                 }, this.id)
-                // A montage rebuilt from its groups has new channels and a new layout, which a view sets up the way
-                // it sets up a montage it switches to, so the rebuild is announced as the active montage again.
-                this._activeMontage?.onPropertyChange('groups', () => {
+                // A montage rebuilt from its groups or its average has new channels and possibly a new layout, which a
+                // view sets up the way it sets up a montage it switches to, so the rebuild is announced as the active
+                // montage again.
+                this._activeMontage?.onPropertyChange(['averageExclusions', 'groups'], () => {
                     this.dispatchPropertyChangeEvent('activeMontage', this.activeMontage, this.activeMontage)
                 }, this.id)
                 // Update filter settings in case they have changed since this montage was created/active.

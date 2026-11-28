@@ -660,13 +660,15 @@ describe('GenericBiosignalResource', () => {
     })
 
     describe('setActiveMontage', () => {
-        it('should announce the active montage again when its groups are rebuilt', async () => {
+        it('should announce the active montage again when its groups or its average are rebuilt', async () => {
             const resource = new TestBiosignalResource('Test', 'eeg')
             const handlers = new Map<string, () => void>()
             const montage = {
                 name: 'grouped',
-                onPropertyChange: vi.fn((property: string, handler: () => void) => {
-                    handlers.set(property, handler)
+                onPropertyChange: vi.fn((property: string | string[], handler: () => void) => {
+                    for (const prop of [property].flat()) {
+                        handlers.set(prop, handler)
+                    }
                 }),
                 removeAllEventListeners: vi.fn(),
                 stopCachingSignals: vi.fn(),
@@ -678,6 +680,41 @@ describe('GenericBiosignalResource', () => {
             const dispatch = vi.spyOn(resource, 'dispatchPropertyChangeEvent')
             handlers.get('groups')!()
             expect(dispatch).toHaveBeenCalledWith('activeMontage', montage, montage)
+            expect(handlers.has('averageExclusions')).toBe(true)
+        })
+    })
+
+    describe('removeMontage', () => {
+        const montage = (name: string) => ({
+            destroy: vi.fn().mockResolvedValue(undefined),
+            name,
+            onPropertyChange: vi.fn(),
+            removeAllEventListeners: vi.fn(),
+            stopCachingSignals: vi.fn(),
+            updateFilters: vi.fn().mockResolvedValue({ success: true }),
+        }) as any
+
+        it('should remove and destroy the montage, showing raw signals if it was active', async () => {
+            const resource = new TestBiosignalResource('Test', 'eeg')
+            const kept = montage('kept')
+            const removed = montage('removed')
+            resource.montages = [kept, removed]
+            await resource.setActiveMontage('removed')
+            expect(await resource.removeMontage('removed')).toBe(true)
+            expect(resource.montages).toEqual([kept])
+            expect(resource.activeMontage).toBeNull()
+            expect(removed.destroy).toHaveBeenCalled()
+            expect(kept.destroy).not.toHaveBeenCalled()
+        })
+
+        it('should keep another active montage and refuse a montage it does not have', async () => {
+            const resource = new TestBiosignalResource('Test', 'eeg')
+            const kept = montage('kept')
+            resource.montages = [kept, montage('removed')]
+            await resource.setActiveMontage('kept')
+            expect(await resource.removeMontage('removed')).toBe(true)
+            expect(resource.activeMontage).toBe(kept)
+            expect(await resource.removeMontage('missing')).toBe(false)
         })
     })
 

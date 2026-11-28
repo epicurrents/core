@@ -134,7 +134,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         inputRangeStart: number,
         inputRangeEnd: number,
         SIGNALS: Float32Array[],
-        config?: ConfigChannelFilter & { excludeActiveFromAvg?: boolean },
+        config?: ConfigChannelFilter,
     ): SignalCachePart {
         // Clamp range to actual cached bounds.
         const cacheStart = Math.max(
@@ -293,6 +293,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                 }
             }
             const refsKey = refs.map(ref => Array.isArray(ref) ? `${ref[0]}:${ref[1]}` : `${ref}`).join(',')
+            const refWeightSum = refs.reduce((sum: number, ref) => sum + (Array.isArray(ref) ? ref[1] : 1), 0)
             if (refsKey !== avgMapRefs) {
                 avgMap.length = 0
                 avgMapRefs = refsKey
@@ -314,22 +315,15 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                 // Check if the average for this particular datapoint has already been calculated.
                 if (chan.averaged && avgMap[sn] !== undefined) {
                     refAvg = avgMap[sn]
-                } else {
+                } else if (refs.length) {
+                    // The reference is the weighted mean of its signals, so a single reference electrode is taken
+                    // as it is whatever its weight, and weights only set the electrodes' shares of an average.
+                    for (const ref of refs) {
+                        refAvg += Array.isArray(ref) ? SIGNALS[ref[0]][sn]*ref[1] : SIGNALS[ref][sn]
+                    }
+                    refAvg = refWeightSum ? refAvg/refWeightSum : 0
                     if (refs.length > 1) {
-                        // Calculate average reference and cache it.
-                        for (const ref of refs) {
-                            const refWeight = Array.isArray(ref) ? ref[1] : 1
-                            const refIndex = Array.isArray(ref) ? ref[0] : ref
-                            refAvg += SIGNALS[refIndex][sn]*refWeight
-                        }
-                        refAvg /= refs.length
                         avgMap[sn] = refAvg
-                    } else if (!refs.length) {
-                        refAvg = 0
-                    } else {
-                        const refWeight = Array.isArray(refs[0]) ? refs[0][1] : 1
-                        const refIndex = Array.isArray(refs[0]) ? refs[0][0] : refs[0]
-                        refAvg = SIGNALS[refIndex][sn]*refWeight
                     }
                 }
                 let actAvg = Array.isArray(chan.active) ? 0 : SIGNALS[chan.active][sn]
@@ -341,12 +335,6 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                         actAvg += SIGNALS[actIndex][sn]*actWeight
                     }
                     actAvg /= chan.active.length
-                }
-                if (config?.excludeActiveFromAvg) {
-                    // Doing this correction separately may seem overly complicated, but if we want
-                    // to cache the average value, it must contain values from all channels.
-                    refAvg -= actAvg/refs.length
-                    refAvg *= refs.length/(refs.length - 1)
                 }
                 data.set([(actAvg - refAvg)], j)
                 j++
@@ -424,7 +412,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         start: number,
         end: number,
         cachePart = true,
-        config?: ConfigChannelFilter & { excludeActiveFromAvg?: boolean }
+        config?: ConfigChannelFilter
     ) {
         // Check that cache is ready.
         if (!this._cache) {

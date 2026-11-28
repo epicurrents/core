@@ -6,6 +6,10 @@
  * homologous pair. Expansion places the groups by the template's layout in the side order the reader has chosen, pairs
  * the channels of each pair as contralateral channels and leaves out the groups that have been hidden, so everything
  * downstream of a montage's template sees a flat template.
+ *
+ * References written by intent, the common average or a local average, are resolved into the electrode lists the
+ * montage maps to signals, and a template from an untrusted source, such as a montage a user has saved, is checked
+ * and rebuilt from its known fields before it is used.
  * @package    epicurrents/core
  * @copyright  2026 Sampsa Lohi
  * @license    Apache-2.0
@@ -14,10 +18,12 @@
 import type {
     BiosignalChannelTemplate,
     BiosignalLaterality,
+    BiosignalMontageAverageReference,
     BiosignalMontageGroup,
     BiosignalMontageGroupedTemplate,
     BiosignalMontageGroupTemplate,
     BiosignalMontageLayoutEntry,
+    BiosignalMontageReference,
     BiosignalMontageSideOrder,
     BiosignalMontageTemplate,
 } from '#types/biosignal'
@@ -47,6 +53,54 @@ type DerivationTemplate = BiosignalChannelTemplate & {
     active?: unknown
     contralateralChannel?: string
     reference?: unknown
+}
+
+/** An electrode of a reference list, by name or with a weight. */
+type ReferenceElectrode = string | [string, number]
+/** Options for resolving a template's references. */
+type ResolveReferenceOptions = {
+    /** Electrodes to leave out of the common average, on top of what the channels of the template exclude. */
+    excludeFromAverage?: string[]
+}
+/** The outcome of checking a template from an untrusted source. */
+type ValidatedTemplate = {
+    /** What was wrong with the template, one message each; a template with problems may still be usable. */
+    problems: string[]
+    /** The template rebuilt from its known and valid fields, or null if nothing usable is left of it. */
+    template: BiosignalMontageGroupedTemplate | null
+}
+
+/** Names that would reach an object's prototype if used as keys. */
+const UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype']
+const LATERALITIES = ['d', 's', 'z', ''] as BiosignalLaterality[]
+
+const electrodeName = (electrode: ReferenceElectrode) => Array.isArray(electrode) ? electrode[0] : electrode
+
+const isElectrodeName = (value: unknown): value is string => {
+    return typeof value === 'string' && value.length > 0 && !UNSAFE_KEYS.some(key => value.includes(key))
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+    return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Is the value an electrode of a reference list: a name, or a name with a positive, finite weight. */
+const isReferenceElectrode = (value: unknown): value is ReferenceElectrode => {
+    if (isElectrodeName(value)) {
+        return true
+    }
+    return Array.isArray(value) && value.length === 2 && isElectrodeName(value[0])
+           && typeof value[1] === 'number' && Number.isFinite(value[1]) && value[1] > 0
+}
+
+type AverageReference = { exclude?: string[], excludeActive?: boolean, type: 'average' }
+
+const isAverageReference = (value: unknown): value is AverageReference => {
+    return isPlainObject(value) && value.type === 'average'
+}
+
+const isLocalReference = (value: unknown): value is { electrodes: ReferenceElectrode[], type: 'local' } => {
+    return isPlainObject(value) && value.type === 'local'
 }
 
 const groupKey = (laterality: BiosignalLaterality, name: string) => `${laterality}\u0000${name}`
@@ -398,9 +452,391 @@ export const resolveMontageTemplate = (
     return {
         ...template,
         // The electrodes and the reference are the base's unless the template names its own, since its channels are.
+        averageReference: template.averageReference ?? base.averageReference,
         electrodes: template.electrodes ?? base.electrodes,
         groups: base.groups.filter(group => selected.has(group.name) || isMetaGroup(group)),
         homologous: template.homologous || base.homologous,
         reference: template.reference ?? base.reference,
     }
+}
+
+/**
+ * List the electrodes of a flat template's common average, before any is left out at run time; empty if no channel of
+ * the template is referenced to the average.
+ * @param template - Flat template, such as the expansion of a grouped one.
+ */
+export const listAverageElectrodes = (template: BiosignalMontageTemplate) => {
+    const channels = (Array.isArray(template.channels) ? template.channels : []) as DerivationTemplate[]
+    if (!channels.some(chan => isAverageReference(chan.reference))) {
+        return []
+    }
+    return averageElectrodes(template.averageReference, channels)
+}
+
+/**
+ * Resolve the references a flat template writes by intent into the electrode lists its montage maps to signals. An
+ * `average` reference becomes the template's common average without the electrodes it excludes, and a `local` one its
+ * own electrodes. Channels referenced otherwise are kept as they are, and the template is returned as it is if none
+ * needs resolving. A channel left with no reference electrode, such as an average that excludes every electrode, is
+ * written so that the montage shows it as a channel with no signal.
+ * @param template - Flat template, such as the expansion of a grouped one.
+ * @param options - Electrodes to leave out of the common average.
+ * @returns The template with every reference as an electrode list.
+ */
+export const resolveMontageReferences = (
+    template: BiosignalMontageTemplate,
+    options: ResolveReferenceOptions = {},
+): BiosignalMontageTemplate => {
+    const channels = (Array.isArray(template.channels) ? template.channels : []) as DerivationTemplate[]
+    if (!channels.some(chan => isAverageReference(chan.reference) || isLocalReference(chan.reference))) {
+        return template
+    }
+    const average = averageElectrodes(template.averageReference, channels)
+    const weightOf = averageWeights(template, average)
+    const fromAverage = new Set((options.excludeFromAverage || []).filter(isElectrodeName))
+    const electrodes = new Set(Array.isArray(template.electrodes) ? template.electrodes : [])
+    const unresolved = [] as string[]
+    const resolved = channels.map(chan => {
+        let reference: ReferenceElectrode[]
+        let averaged = chan.averaged
+        if (isAverageReference(chan.reference)) {
+            const excluded = new Set([
+                ...fromAverage,
+                ...(Array.isArray(chan.reference.exclude) ? chan.reference.exclude : []),
+            ])
+            if (chan.reference.excludeActive && typeof chan.active === 'string') {
+                excluded.add(chan.active)
+            }
+            reference = average.filter(electrode => !excluded.has(electrode)).map(electrode => {
+                const weight = weightOf(electrode)
+                return weight === 1 ? electrode : [electrode, weight] as [string, number]
+            })
+            averaged = true
+        } else if (isLocalReference(chan.reference)) {
+            reference = (Array.isArray(chan.reference.electrodes) ? chan.reference.electrodes : [])
+                        .filter(isReferenceElectrode)
+            for (const electrode of reference) {
+                electrodes.add(electrodeName(electrode))
+            }
+        } else {
+            return chan
+        }
+        if (!reference.length) {
+            unresolved.push(chan.name)
+            // No electrode of the montage is named an empty string, so the channel is mapped as one without signal.
+            return { ...chan, active: '', reference: [] }
+        }
+        return { ...chan, averaged, reference }
+    })
+    if (unresolved.length) {
+        Log.warn(
+            `Montage '${template.name}' leaves channels ${unresolved.join(', ')} with no reference electrode; they ` +
+            `are shown without signal.`,
+        SCOPE)
+    }
+    for (const electrode of average) {
+        electrodes.add(electrode)
+    }
+    return { ...template, channels: resolved as BiosignalChannelTemplate[], electrodes: [...electrodes] }
+}
+
+/**
+ * The electrodes of a template's common average: the ones it lists, or the active electrodes of the channels
+ * referenced to the average, in channel order.
+ */
+const averageElectrodes = (average: BiosignalMontageAverageReference | undefined, channels: DerivationTemplate[]) => {
+    const names = Array.isArray(average?.electrodes)
+                ? average.electrodes
+                : channels.filter(chan => isAverageReference(chan.reference)).map(chan => chan.active)
+    return [...new Set(names.filter(isElectrodeName))]
+}
+
+/** The weight of each electrode of a template's common average; an unlisted or invalid weight is 1. */
+const averageWeights = (template: BiosignalMontageTemplate, average: string[]) => {
+    const weights = isPlainObject(template.averageReference?.weights) ? template.averageReference.weights : {}
+    const invalid = average.filter(electrode => {
+        const weight = Object.hasOwn(weights, electrode) ? weights[electrode] : 1
+        return typeof weight !== 'number' || !Number.isFinite(weight) || weight <= 0
+    })
+    if (invalid.length) {
+        Log.warn(
+            `Montage '${template.name}' gives electrodes ${invalid.join(', ')} of its average a weight that is not a ` +
+            `positive number; they weigh 1.`,
+        SCOPE)
+    }
+    return (electrode: string) => {
+        return Object.hasOwn(weights, electrode) && !invalid.includes(electrode) ? weights[electrode] : 1
+    }
+}
+
+/**
+ * Check a grouped template from an untrusted source, such as a montage a user has saved, and rebuild it from the
+ * fields a grouped template has. Invalid parts are dropped where the rest stays usable: a channel without a name or an
+ * active electrode, a group without a name or channels, a reference electrode that is not a name with an optional
+ * positive weight. Electrodes the setup lacks are reported but kept, since a recording may carry only part of its
+ * setup and the montage then shows those channels without signal.
+ * @param input - The template as read from its source.
+ * @param knownElectrodes - Names of the electrodes of the setup the template is for, if they are to be checked.
+ * @returns The rebuilt template and what was wrong with the input.
+ */
+export const validateMontageTemplate = (input: unknown, knownElectrodes?: string[]): ValidatedTemplate => {
+    const problems = [] as string[]
+    if (!isPlainObject(input)) {
+        return { problems: ['The montage is not an object.'], template: null }
+    }
+    if (!isElectrodeName(input.name)) {
+        return { problems: ['The montage has no valid name.'], template: null }
+    }
+    const name = input.name
+    const base = isElectrodeName(input.base) ? input.base : undefined
+    const groups = Array.isArray(input.groups)
+                 ? input.groups.map((group, i) => validateGroup(group, i, problems)).filter(group => group !== null)
+                 : undefined
+    if (!base && !groups?.length) {
+        problems.push('The montage has no usable groups and names no base.')
+        return { problems, template: null }
+    }
+    const layout = Array.isArray(input.layout)
+                 ? input.layout.filter((entry, i) => {
+                       const valid = isLayoutEntry(entry)
+                       if (!valid) {
+                           problems.push(`Layout entry ${i + 1} is not valid and was dropped.`)
+                       }
+                       return valid
+                   }) as BiosignalMontageLayoutEntry[]
+                 : undefined
+    if (base && !layout) {
+        problems.push('The montage names a base but has no layout to select its groups with.')
+        return { problems, template: null }
+    }
+    if (input.homologous !== undefined && input.homologous !== 'alternate' && input.homologous !== 'blocks') {
+        problems.push(`Homologous mode '${String(input.homologous)}' is not known; the default is used.`)
+    }
+    const used = new Set<string>()
+    for (const group of groups || []) {
+        for (const chan of group.channels as DerivationTemplate[]) {
+            for (const electrode of channelElectrodes(chan)) {
+                used.add(electrode)
+            }
+        }
+    }
+    const averageReference = validateAverageReference(input.averageReference, problems)
+    for (const electrode of averageReference?.electrodes || []) {
+        used.add(electrode)
+    }
+    const listed = Array.isArray(input.electrodes) ? input.electrodes.filter(isElectrodeName) : []
+    const electrodes = groups ? [...new Set([...listed, ...used])] : listed.length ? listed : undefined
+    if (knownElectrodes) {
+        const unknown = [...used].filter(electrode => !knownElectrodes.includes(electrode))
+        if (unknown.length) {
+            problems.push(`Electrodes ${unknown.join(', ')} are not part of the setup.`)
+        }
+    }
+    const template = {
+        description: typeof input.description === 'string' ? input.description
+                     : Array.isArray(input.description) ? input.description.filter(line => typeof line === 'string')
+                     : '',
+        label: typeof input.label === 'string' && input.label ? input.label : name,
+        name,
+        reference: validateReferenceSignal(input.reference),
+    } as BiosignalMontageGroupedTemplate
+    if (averageReference) {
+        template.averageReference = averageReference
+    }
+    if (base) {
+        template.base = base
+    }
+    if (electrodes) {
+        template.electrodes = electrodes
+    }
+    if (groups) {
+        template.groups = groups
+    }
+    if (input.homologous === 'alternate' || input.homologous === 'blocks') {
+        template.homologous = input.homologous
+    }
+    if (layout) {
+        template.layout = layout
+    }
+    return { problems, template }
+}
+
+/** Names of the electrodes a template channel derives its signal from. */
+const channelElectrodes = (chan: DerivationTemplate) => {
+    const names = [] as string[]
+    const active = Array.isArray(chan.active) ? chan.active : [chan.active]
+    const reference = isLocalReference(chan.reference) ? chan.reference.electrodes
+                    : Array.isArray(chan.reference) ? chan.reference
+                    : []
+    for (const electrode of [...active, ...reference]) {
+        if (isReferenceElectrode(electrode)) {
+            names.push(electrodeName(electrode))
+        }
+    }
+    return names
+}
+
+const isLayoutEntry = (entry: unknown): entry is BiosignalMontageLayoutEntry => {
+    if (isElectrodeName(entry)) {
+        return true
+    }
+    if (!isPlainObject(entry) || !isElectrodeName(entry.name)) {
+        return false
+    }
+    return (entry.laterality === undefined || entry.laterality === 's' || entry.laterality === 'd')
+           && (entry.primary === undefined || entry.primary === true)
+           && (entry.secondary === undefined || entry.secondary === true)
+}
+
+const validateAverageReference = (value: unknown, problems: string[]) => {
+    if (value === undefined) {
+        return undefined
+    }
+    if (!isPlainObject(value)) {
+        problems.push('The average reference is not an object; the default average is used.')
+        return undefined
+    }
+    const average = {} as BiosignalMontageAverageReference
+    if (Array.isArray(value.electrodes)) {
+        average.electrodes = value.electrodes.filter(isElectrodeName)
+    }
+    if (isPlainObject(value.weights)) {
+        const weights = {} as Record<string, number>
+        for (const [electrode, weight] of Object.entries(value.weights)) {
+            if (isElectrodeName(electrode) && typeof weight === 'number' && Number.isFinite(weight) && weight > 0) {
+                weights[electrode] = weight
+            } else {
+                problems.push(`The weight of electrode '${electrode}' in the average is not a positive number.`)
+            }
+        }
+        average.weights = weights
+    }
+    return average
+}
+
+const validateChannel = (chan: unknown, where: string, problems: string[]) => {
+    if (!isPlainObject(chan) || !isElectrodeName(chan.name)) {
+        problems.push(`A channel of ${where} has no valid name and was dropped.`)
+        return null
+    }
+    const active = isElectrodeName(chan.active) ? chan.active
+                 : Array.isArray(chan.active) && chan.active.length && chan.active.every(isReferenceElectrode)
+                 ? chan.active
+                 : null
+    if (!active) {
+        problems.push(`Channel '${chan.name}' of ${where} has no valid active electrode and was dropped.`)
+        return null
+    }
+    if (typeof chan.modality !== 'string' || !chan.modality) {
+        problems.push(`Channel '${chan.name}' of ${where} has no modality and was dropped.`)
+        return null
+    }
+    const valid = {
+        active,
+        label: typeof chan.label === 'string' && chan.label ? chan.label : chan.name,
+        laterality: LATERALITIES.includes(chan.laterality as BiosignalLaterality) ? chan.laterality : '',
+        modality: chan.modality,
+        name: chan.name,
+        reference: validateReference(chan.reference, `channel '${chan.name}' of ${where}`, problems),
+        unit: typeof chan.unit === 'string' ? chan.unit : '',
+    } as Record<string, unknown>
+    if (chan.averaged === true) {
+        valid.averaged = true
+    }
+    if (chan.polarity === -1 || chan.polarity === 0 || chan.polarity === 1) {
+        valid.polarity = chan.polarity
+    }
+    if (typeof chan.scale === 'number' && Number.isFinite(chan.scale)) {
+        valid.scale = chan.scale
+    }
+    for (const field of ['highpassFilter', 'lowpassFilter', 'notchFilter', 'sensitivity'] as const) {
+        const value = chan[field]
+        if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+            valid[field] = value
+        }
+    }
+    if (
+        Array.isArray(chan.displayRange) && chan.displayRange.length === 2
+        && chan.displayRange.every(bound => typeof bound === 'number' && Number.isFinite(bound))
+    ) {
+        valid.displayRange = [chan.displayRange[0], chan.displayRange[1]]
+    }
+    return valid as BiosignalChannelTemplate
+}
+
+const validateGroup = (group: unknown, index: number, problems: string[]) => {
+    if (!isPlainObject(group) || !isElectrodeName(group.name) || !Array.isArray(group.channels)) {
+        problems.push(`Group ${index + 1} has no valid name or channels and was dropped.`)
+        return null
+    }
+    const where = `group '${group.name}'`
+    const channels = group.channels.map(chan => validateChannel(chan, where, problems))
+                                   .filter(chan => chan !== null)
+    if (!channels.length) {
+        problems.push(`Group '${group.name}' has no usable channels and was dropped.`)
+        return null
+    }
+    const valid = {
+        channels,
+        laterality: LATERALITIES.includes(group.laterality as BiosignalLaterality) ? group.laterality : '',
+        name: group.name,
+    } as BiosignalMontageGroupTemplate
+    if (group.crossing === true) {
+        valid.crossing = true
+    }
+    if (typeof group.height === 'number' && Number.isFinite(group.height) && group.height > 0) {
+        valid.height = group.height
+    }
+    if (typeof group.label === 'string' && group.label) {
+        valid.label = group.label
+    }
+    return valid
+}
+
+const validateReference = (value: unknown, where: string, problems: string[]): BiosignalMontageReference => {
+    if (value === undefined) {
+        return []
+    }
+    if (Array.isArray(value)) {
+        const valid = value.filter(isReferenceElectrode)
+        if (valid.length !== value.length) {
+            problems.push(`Some reference electrodes of ${where} are not valid and were dropped.`)
+        }
+        return valid
+    }
+    if (isAverageReference(value)) {
+        const average = { type: 'average' } as AverageReference
+        if (Array.isArray(value.exclude)) {
+            average.exclude = value.exclude.filter(isElectrodeName)
+        }
+        if (value.excludeActive === true) {
+            average.excludeActive = true
+        }
+        return average
+    }
+    if (isLocalReference(value) && Array.isArray(value.electrodes)) {
+        const electrodes = value.electrodes.filter(isReferenceElectrode)
+        if (electrodes.length !== value.electrodes.length) {
+            problems.push(`Some reference electrodes of ${where} are not valid and were dropped.`)
+        }
+        return { electrodes, type: 'local' }
+    }
+    problems.push(`The reference of ${where} is not valid; the channel is shown as recorded.`)
+    return []
+}
+
+const validateReferenceSignal = (value: unknown): BiosignalMontageTemplate['reference'] => {
+    if (!isPlainObject(value)) {
+        return null
+    }
+    const signal = {
+        common: value.common === true,
+        description: typeof value.description === 'string' ? value.description : '',
+        label: typeof value.label === 'string' ? value.label : '',
+        type: typeof value.type === 'string' ? value.type : '',
+    } as NonNullable<BiosignalMontageTemplate['reference']>
+    if (typeof value.unit === 'string') {
+        signal.unit = value.unit
+    }
+    return signal
 }

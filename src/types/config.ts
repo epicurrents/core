@@ -113,6 +113,18 @@ export interface AppSettings {
          * Only fields the owning module lists in `_userDefinable` are ever sent or applied, so a
          * compromised or misconfigured backend cannot reach settings the user could not set anyway.
          */
+        /**
+         * Address of a backend that stores the montages the signed-in user has defined, or an empty
+         * string (the default) to keep them in this browser's storage only.
+         *
+         * The address answers `GET` with `{ "revision": string, "settings": document }`, where the
+         * document is the interface's versioned montage document, and accepts `PUT` of
+         * `{ "revision": string, "settings": document }`, refusing it with 409 when the stored
+         * document has changed since the revision given. Requests are sent with same-origin
+         * credentials, and any failure is logged and otherwise ignored — browser storage remains
+         * the copy the montages are read from.
+         */
+        userMontagesBackend: string
         userSettingsBackend: string
     }
     interface: unknown

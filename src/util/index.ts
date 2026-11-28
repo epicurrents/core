@@ -71,8 +71,11 @@ import {
 import {
     expandMontageTemplate,
     isGroupedTemplate,
+    listAverageElectrodes,
     listMontageGroups,
+    resolveMontageReferences,
     resolveMontageTemplate,
+    validateMontageTemplate,
 } from './montage'
 import {
     inlineWorker,
@@ -141,6 +144,7 @@ export {
     isEmptyObject,
     isGroupedTemplate,
     lastFractOnlyIfSignificant,
+    listAverageElectrodes,
     listMontageGroups,
     mapMontageChannels,
     mapSignalsToSamplingRates,
@@ -151,6 +155,7 @@ export {
     partsNotCached,
     RelayLogMessage,
     resampleSignal,
+    resolveMontageReferences,
     resolveMontageTemplate,
     resolveTrendEpochLength,
     resolveTrendEpochStep,
@@ -173,6 +178,7 @@ export {
     trendEpochCount,
     trendEpochRange,
     validateCommissionProps,
+    validateMontageTemplate,
 }
 export {
     detectTextEncoding,

@@ -1894,7 +1894,7 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
      * Compute one derivation's samples from already-decoded source signals.
      *
      * Dispatches on `slot.operation`:
-     * - `'linear'`: weighted sum of `active` minus weighted sum of `reference`, sample by sample.
+     * - `'linear'`: weighted sum of `active` minus the weighted mean of `reference`, sample by sample.
      *   Matches the inline weighted-combination math that `MontageProcessor` already runs for
      *   `MontageChannel.active` / `.reference` — declaring the same combination at setup level
      *   buys cascade-reach and trend-reach for free.
@@ -1943,6 +1943,8 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         }
         // Default: linear (active − reference), matching the inline derivation in MontageProcessor.
         const refs = toEntries(slot.reference)
+        // The reference is the weighted mean of its signals.
+        const refWeightSum = refs.reduce((sum, [, weight]) => sum + weight, 0)
         for (let i = 0; i < length; i++) {
             let act = 0
             for (const [idx, weight] of actives) {
@@ -1955,8 +1957,8 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             for (const [idx, weight] of refs) {
                 ref += (sourceSignals[idx]?.data[i] ?? 0)*weight
             }
-            if (refs.length > 1) {
-                ref /= refs.length
+            if (refWeightSum) {
+                ref /= refWeightSum
             }
             out[i] = act - ref
         }

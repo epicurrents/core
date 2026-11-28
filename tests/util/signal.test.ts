@@ -1884,5 +1884,21 @@ describe('Signal utilities', () => {
                 displayRange: [-5, 5], highpassFilter: 0, lowpassFilter: 10, notchFilter: null,
             }))
         })
+
+        it('gives a list for a montage of one channel, as for any other', () => {
+            const channels = mapMontageChannels(setup, {
+                channels: [channel('c4-m1', 'eeg')],
+                channelSpacing: 1,
+                electrodes: ['c4-m1'],
+                groupSpacing: 1,
+                isRaw: false,
+                layout: [1],
+                yPadding: 1,
+            } as unknown as Parameters<typeof mapMontageChannels>[1])
+            expect(Array.isArray(channels)).toBe(true)
+            expect(channels.map(c => c.name)).toEqual(['c4-m1'])
+            const single = { channels: [setup.channels[0]] } as unknown as Parameters<typeof mapMontageChannels>[0]
+            expect(Array.isArray(mapMontageChannels(single))).toBe(true)
+        })
     })
 })

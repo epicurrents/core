@@ -2,14 +2,19 @@ import { Log } from 'scoped-event-log'
 import {
     expandMontageTemplate,
     isGroupedTemplate,
+    listAverageElectrodes,
     listMontageGroups,
+    resolveMontageReferences,
     resolveMontageTemplate,
+    validateMontageTemplate,
 } from '../../src/util/montage'
 import type {
     BiosignalChannelTemplate,
     BiosignalLaterality,
     BiosignalMontageGroupedTemplate,
     BiosignalMontageGroupTemplate,
+    BiosignalMontageReference,
+    BiosignalMontageTemplate,
 } from '../../src/types/biosignal'
 
 vi.mock('scoped-event-log', () => ({
@@ -353,6 +358,177 @@ describe('Montage template utilities', () => {
         it('should refuse a template declaring no groups and naming no base', () => {
             const empty = { ...template([]), groups: undefined } as BiosignalMontageGroupedTemplate
             expect(resolveMontageTemplate(empty, lookup)).toBeNull()
+        })
+    })
+
+    describe('resolveMontageReferences', () => {
+        /** A channel deriving `active` against `reference`. */
+        const derivation = (active: string, reference: BiosignalMontageReference) => ({
+            active,
+            label: active,
+            laterality: '',
+            modality: 'eeg',
+            name: `${active}-ref`,
+            reference,
+            unit: 'uV',
+        }) as unknown as BiosignalChannelTemplate
+        const flat = (
+            channels: BiosignalChannelTemplate[],
+            extra: Partial<BiosignalMontageTemplate> = {},
+        ): BiosignalMontageTemplate => ({
+            channels,
+            description: '',
+            electrodes: [],
+            label: 'Test',
+            layout: [channels.length],
+            name: 'test',
+            reference: null,
+            ...extra,
+        })
+        const referenceOf = (template: BiosignalMontageTemplate, name: string) => {
+            return (template.channels.find(c => c.name === name) as unknown as { reference: unknown }).reference
+        }
+        const AVERAGE = { type: 'average' } as const
+
+        it('should return a template with no reference to resolve as it is', () => {
+            const own = flat([derivation('fp1', ['f7'])])
+            expect(resolveMontageReferences(own)).toBe(own)
+        })
+
+        it('should reference average channels to the actives of the averaged channels by default', () => {
+            const resolved = resolveMontageReferences(flat([
+                derivation('fp1', AVERAGE), derivation('fp2', AVERAGE), derivation('cz', AVERAGE),
+            ]))
+            expect(referenceOf(resolved, 'fp1-ref')).toEqual(['fp1', 'fp2', 'cz'])
+            expect((resolved.channels[0] as unknown as { averaged: boolean }).averaged).toBe(true)
+            expect(resolved.electrodes).toEqual(['fp1', 'fp2', 'cz'])
+        })
+
+        it('should use the listed average electrodes and weights', () => {
+            const resolved = resolveMontageReferences(flat([derivation('f9', AVERAGE)], {
+                averageReference: { electrodes: ['fp1', 'fp2', 'cz'], weights: { cz: 2, fp2: -1 } },
+            }))
+            expect(referenceOf(resolved, 'f9-ref')).toEqual(['fp1', 'fp2', ['cz', 2]])
+            expect(Log.warn).toHaveBeenCalledTimes(1)
+            expect(resolved.electrodes).toEqual(['fp1', 'fp2', 'cz'])
+        })
+
+        it('should leave out the excluded electrodes and the active one where asked', () => {
+            const resolved = resolveMontageReferences(flat([
+                derivation('fp1', { exclude: ['fp2'], type: 'average' }),
+                derivation('fp2', { excludeActive: true, type: 'average' }),
+                derivation('cz', AVERAGE),
+            ]))
+            expect(referenceOf(resolved, 'fp1-ref')).toEqual(['fp1', 'cz'])
+            expect(referenceOf(resolved, 'fp2-ref')).toEqual(['fp1', 'cz'])
+            expect(referenceOf(resolved, 'cz-ref')).toEqual(['fp1', 'fp2', 'cz'])
+        })
+
+        it('should leave the electrodes excluded at run time out of every average but not of a local one', () => {
+            const resolved = resolveMontageReferences(flat([
+                derivation('fp1', AVERAGE),
+                derivation('fp2', AVERAGE),
+                derivation('cz', { electrodes: ['fp1', ['fp2', 0.5]], type: 'local' }),
+            ]), { excludeFromAverage: ['fp2'] })
+            expect(referenceOf(resolved, 'fp1-ref')).toEqual(['fp1'])
+            expect(referenceOf(resolved, 'cz-ref')).toEqual(['fp1', ['fp2', 0.5]])
+        })
+
+        it('should add the electrodes of a local reference to the template', () => {
+            const resolved = resolveMontageReferences(flat([
+                derivation('c3', { electrodes: ['f3', 'p3', ['t7', 2]], type: 'local' }),
+            ], { electrodes: ['c3'] }))
+            expect(resolved.electrodes).toEqual(['c3', 'f3', 'p3', 't7'])
+        })
+
+        it('should show a channel left with no reference electrode without signal', () => {
+            const resolved = resolveMontageReferences(flat([
+                derivation('fp1', { excludeActive: true, type: 'average' }),
+                derivation('cz', { electrodes: [], type: 'local' }),
+            ]))
+            expect(resolved.channels.map(c => (c as unknown as { active: string }).active)).toEqual(['', ''])
+            expect(Log.warn).toHaveBeenCalledTimes(1)
+        })
+
+        it('should list the average electrodes, or none without an average reference', () => {
+            expect(listAverageElectrodes(flat([derivation('fp1', AVERAGE), derivation('o1', ['fp1'])])))
+                .toEqual(['fp1'])
+            expect(listAverageElectrodes(flat([derivation('o1', ['fp1'])]))).toEqual([])
+        })
+    })
+
+    describe('validateMontageTemplate', () => {
+        const valid = () => ({
+            groups: [{
+                channels: [
+                    {
+                        active: 'fp1', label: 'Fp1-AVG', modality: 'eeg', name: 'fp1-avg', reference: { type: 'average' },
+                    },
+                    { active: 'fp2', label: 'Fp2-F8', modality: 'eeg', name: 'fp2-f8', reference: [['f8', 2]] },
+                ],
+                laterality: 's',
+                name: 'chain',
+            }],
+            label: 'Mine',
+            name: 'user:1',
+        })
+
+        it('should rebuild a valid template from its known fields and derive its electrodes', () => {
+            const { problems, template: out } = validateMontageTemplate({ ...valid(), extra: 'dropped' })
+            expect(problems).toEqual([])
+            expect(out).not.toHaveProperty('extra')
+            expect(out?.electrodes).toEqual(['fp1', 'fp2', 'f8'])
+            expect(out?.groups?.[0].channels[0]).toEqual({
+                active: 'fp1', label: 'Fp1-AVG', laterality: '', modality: 'eeg', name: 'fp1-avg',
+                reference: { type: 'average' }, unit: '',
+            })
+            expect(out?.reference).toBeNull()
+        })
+
+        it('should refuse what is not a template, or has no name or nothing to show', () => {
+            expect(validateMontageTemplate('montage').template).toBeNull()
+            expect(validateMontageTemplate({ ...valid(), name: '' }).template).toBeNull()
+            expect(validateMontageTemplate({ ...valid(), groups: [] }).template).toBeNull()
+            expect(validateMontageTemplate({ base: 'lon', name: 'user:2' }).template).toBeNull()
+        })
+
+        it('should drop invalid channels, groups, references and layout entries and say so', () => {
+            const input = valid()
+            input.groups[0].channels.push(
+                { active: '', label: 'x', modality: 'eeg', name: 'no-active', reference: [] } as never,
+                { active: 'o1', label: 'O1', modality: 'eeg', name: 'o1', reference: ['f7', ['f8', -1], 3] } as never,
+            )
+            const { problems, template: out } = validateMontageTemplate({
+                ...input,
+                groups: [...input.groups, { channels: [], name: 'empty' }, { name: '__proto__' }],
+                layout: ['chain', { name: 'chain', laterality: 'z' }],
+            })
+            expect(out?.groups?.map(g => g.name)).toEqual(['chain'])
+            expect(names(out!.groups![0].channels)).toEqual(['fp1-avg', 'fp2-f8', 'o1'])
+            expect((out!.groups![0].channels[2] as unknown as { reference: unknown }).reference).toEqual(['f7'])
+            expect(out?.layout).toEqual(['chain'])
+            expect(problems).toHaveLength(5)
+        })
+
+        it('should keep a template with a base and a layout', () => {
+            const { template: out } = validateMontageTemplate({ base: 'lon', layout: ['temporal'], name: 'user:3' })
+            expect(out).toMatchObject({ base: 'lon', layout: ['temporal'], name: 'user:3' })
+            expect(out?.groups).toBeUndefined()
+        })
+
+        it('should report the electrodes the setup lacks and keep them', () => {
+            const { problems, template: out } = validateMontageTemplate(valid(), ['fp1', 'fp2'])
+            expect(problems).toEqual(['Electrodes f8 are not part of the setup.'])
+            expect(out?.electrodes).toContain('f8')
+        })
+
+        it('should keep valid average weights and drop the rest', () => {
+            const { problems, template: out } = validateMontageTemplate({
+                ...valid(),
+                averageReference: { electrodes: ['fp1', 'fp2'], weights: { fp1: 2, fp2: 0 } },
+            })
+            expect(out?.averageReference).toEqual({ electrodes: ['fp1', 'fp2'], weights: { fp1: 2 } })
+            expect(problems).toHaveLength(1)
         })
     })
 })
