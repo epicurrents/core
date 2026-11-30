@@ -76,20 +76,21 @@ const CONFIG_SCHEMA = {
 const SCOPE = 'GenericBiosignalMontage'
 
 export default abstract class GenericBiosignalMontage extends GenericAsset implements BiosignalMontage {
+    protected _applyToMontage: boolean = false
     /** Electrodes left out of the common average at run time. */
     protected _averageExclusions = [] as string[]
-    protected _channels: MontageChannel[] = []
-    /**
-     * Spacing of the last channel layout given with `setChannelLayout`, without its layout and group heights, so that
-     * a montage rebuilt from its groups is laid out as it was.
-     */
-    protected _channelLayout: ConfigChannelLayout | null = null
     protected _cachedSignals = {
         start: 0,
         end: 0,
         signals: []
     } as SignalCachePart
     protected _cacheParts = [] as SignalCachePart[]
+    /**
+     * Spacing of the last channel layout given with `setChannelLayout`, without its layout and group heights, so that
+     * a montage rebuilt from its groups is laid out as it was.
+     */
+    protected _channelLayout: ConfigChannelLayout | null = null
+    protected _channels: MontageChannel[] = []
     /** The flat template the montage is set up with, every reference resolved into electrodes. */
     protected _config: BiosignalMontageTemplate | null =  null
     /** Groups of a grouped template hidden from the montage. */
@@ -111,12 +112,11 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
      */
     protected _groupedTemplate: BiosignalMontageGroupedTemplate | null = null
     protected _highlights = new Map<string, unknown>()
-    protected _applyToMontage: boolean = false
     protected _label: string
     protected _pageLength: number | null = null
     protected _pageStep: number | null = null
-    protected _reference: BiosignalMontageReferenceSignal = null
     protected _recording: BiosignalResource
+    protected _reference: BiosignalMontageReferenceSignal = null
     protected _sensitivity: number | null = null
     protected _service: MontageService
     protected _setup: BiosignalSetup
@@ -142,6 +142,8 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
             this.setupChannels(template)
         }
     }
+
+    // Getters and setters.
     get applyToMontage () {
         return this._applyToMontage
     }
@@ -160,7 +162,6 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     get cacheStatus ()  {
         return this._cachedSignals
     }
-    // Getters and setters.
     get channels () {
         return this._channels
     }
@@ -257,15 +258,7 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     get referenceLabel () {
         return this._reference?.label || ''
     }
-    get setup () {
-        return this._setup
-    }
-    get service () {
-        return this._service
-    }
-    get serviceId () {
-        return this._service.id
-    }
+
     get sensitivity () {
         return this._sensitivity
     }
@@ -276,6 +269,18 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         }
         this._setPropertyValue('sensitivity', value)
     }
+
+    get service () {
+        return this._service
+    }
+    get serviceId () {
+        return this._service.id
+    }
+
+    get setup () {
+        return this._setup
+    }
+
     get sideOrder () {
         return this._sideOrder
     }
@@ -522,6 +527,10 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         return this._trends.get(name) || null
     }
 
+    async invalidateCache () {
+        await this._service.invalidateCache()
+    }
+
     mapChannels (config?: ConfigMapChannels) {
         return mapMontageChannels(this._setup, config)
     }
@@ -543,21 +552,11 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         await this._service?.releaseWorker()
     }
 
-    removeHighlightContext (name: string) {
-        if (!this._highlights.has(name)) {
-            Log.error(`Could not find highlight context ${name}.`, SCOPE)
-            return false
+    removeAllEventListeners (subscriber?: string) {
+        for (const chan of this._channels) {
+            chan.removeAllEventListeners(subscriber)
         }
-        const oldHighlights = this.highlights
-        const saved = this._highlights.get(name)
-        this._highlights.delete(name)
-        const newHighlights = this.highlights
-        if (!this.dispatchPropertyChangeEvent('highlights', newHighlights, oldHighlights, 'before')) {
-            this._highlights.set(name, saved)
-            return false
-        }
-        this.dispatchPropertyChangeEvent('highlights', newHighlights, oldHighlights, 'after')
-        return true
+        super.removeAllEventListeners(subscriber)
     }
 
     removeAllHighlights () {
@@ -594,6 +593,23 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         this.dispatchPropertyChangeEvent('trends', newTrends, oldTrends, 'after')
     }
 
+    removeHighlightContext (name: string) {
+        if (!this._highlights.has(name)) {
+            Log.error(`Could not find highlight context ${name}.`, SCOPE)
+            return false
+        }
+        const oldHighlights = this.highlights
+        const saved = this._highlights.get(name)
+        this._highlights.delete(name)
+        const newHighlights = this.highlights
+        if (!this.dispatchPropertyChangeEvent('highlights', newHighlights, oldHighlights, 'before')) {
+            this._highlights.set(name, saved)
+            return false
+        }
+        this.dispatchPropertyChangeEvent('highlights', newHighlights, oldHighlights, 'after')
+        return true
+    }
+
     removeTrend (name: string) {
         const trend = this._trends.get(name)
         if (!trend) {
@@ -610,13 +626,6 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         }
         this.dispatchPropertyChangeEvent('trends', newTrends, oldTrends, 'after')
         return true
-    }
-
-    removeAllEventListeners (subscriber?: string) {
-        for (const chan of this._channels) {
-            chan.removeAllEventListeners(subscriber)
-        }
-        super.removeAllEventListeners(subscriber)
     }
 
     resetChannels(): void {
@@ -665,6 +674,29 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         }
     }
 
+    async setAverageExclusions (electrodes: string[]) {
+        if (!Array.isArray(electrodes) || electrodes.some(e => typeof e !== 'string')) {
+            Log.error(`Average exclusions of montage '${this.name}' must be a list of electrode names.`, SCOPE)
+            return false
+        }
+        const average = this._expandedTemplate ? listAverageElectrodes(this._expandedTemplate) : []
+        if (!average.length) {
+            Log.warn(`Montage '${this.name}' has no channel referenced to a common average.`, SCOPE)
+            return false
+        }
+        const next = [...new Set(electrodes)].filter(e => average.includes(e))
+        const previous = this._averageExclusions
+        if (next.length === previous.length && next.every(e => previous.includes(e))) {
+            return false
+        }
+        this._averageExclusions = next
+        if (!(await this._rebuildChannels(() => { this._averageExclusions = previous }))) {
+            return false
+        }
+        this.dispatchPropertyChangeEvent('averageExclusions', [...next], [...previous])
+        return true
+    }
+
     setChannelLayout (config?: ConfigChannelLayout) {
         if (config) {
             const { groupHeights: _heights, layout: _layout, ...spacing } = config
@@ -709,33 +741,6 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         return true
     }
 
-    setInterruptions (interruptions: SignalInterruptionMap) {
-        this._service.setInterruptions(interruptions)
-    }
-
-    async setAverageExclusions (electrodes: string[]) {
-        if (!Array.isArray(electrodes) || electrodes.some(e => typeof e !== 'string')) {
-            Log.error(`Average exclusions of montage '${this.name}' must be a list of electrode names.`, SCOPE)
-            return false
-        }
-        const average = this._expandedTemplate ? listAverageElectrodes(this._expandedTemplate) : []
-        if (!average.length) {
-            Log.warn(`Montage '${this.name}' has no channel referenced to a common average.`, SCOPE)
-            return false
-        }
-        const next = [...new Set(electrodes)].filter(e => average.includes(e))
-        const previous = this._averageExclusions
-        if (next.length === previous.length && next.every(e => previous.includes(e))) {
-            return false
-        }
-        this._averageExclusions = next
-        if (!(await this._rebuildChannels(() => { this._averageExclusions = previous }))) {
-            return false
-        }
-        this.dispatchPropertyChangeEvent('averageExclusions', [...next], [...previous])
-        return true
-    }
-
     async setHighpassFilter (value: number, target?: string | number) {
         if (typeof target === 'number') {
             this._channels[target].highpassFilter = value
@@ -743,6 +748,10 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
             this._filters.highpass = value
         }
         return this.updateFilters()
+    }
+
+    setInterruptions (interruptions: SignalInterruptionMap) {
+        this._service.setInterruptions(interruptions)
     }
 
     async setLowpassFilter (value: number, target?: string | number) {
@@ -844,10 +853,6 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
 
     async setupServiceWithCache (cache: SignalDataCache) {
         return this._service.setupMontageWithCache(cache)
-    }
-
-    async invalidateCache () {
-        await this._service.invalidateCache()
     }
 
     async setupServiceWithInputMutex (inputProps: MutexExportProperties) {

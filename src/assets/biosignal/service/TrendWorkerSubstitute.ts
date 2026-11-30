@@ -30,12 +30,12 @@ type TrendComputationProps = {
 }
 
 export default class TrendWorkerSubstitute implements BiosignalTrendService {
+    protected _processor: TrendProcessor | null = null
+    protected _trendComputations = new Map<string, TrendComputationProps>()
+
     // Minimal AssetService surface (id, name) so callers that check these fields work.
     readonly id = `trend-substitute-${Math.random().toString(36).slice(2)}`
     readonly name = 'TrendWorkerSubstitute'
-
-    protected _processor: TrendProcessor | null = null
-    protected _trendComputations = new Map<string, TrendComputationProps>()
 
     protected _handleWorkerMessage (data: { action: string;[k: string]: unknown }) {
         if (data.action === 'trend-epoch') {
@@ -100,12 +100,6 @@ export default class TrendWorkerSubstitute implements BiosignalTrendService {
 
     setInterruptions (interruptions: import('#types/biosignal').SignalInterruptionMap) {
         this._processor?.setInterruptions(interruptions)
-    }
-
-    async shiftInputPositions (moves: BufferRangeMove[]): Promise<boolean> {
-        // The in-process processor delegates to its input cache; on the no-SAB path there are
-        // no buffer views and the call is a no-op success.
-        return this._processor?.setBufferRange(undefined, moves) ?? true
     }
 
     async setupTrend (
@@ -176,5 +170,11 @@ export default class TrendWorkerSubstitute implements BiosignalTrendService {
         }
         Log.debug(`TrendWorkerSubstitute set up.`, SCOPE)
         return { success: true }
+    }
+
+    async shiftInputPositions (moves: BufferRangeMove[]): Promise<boolean> {
+        // The in-process processor delegates to its input cache; on the no-SAB path there are
+        // no buffer views and the call is a no-op success.
+        return this._processor?.setBufferRange(undefined, moves) ?? true
     }
 }

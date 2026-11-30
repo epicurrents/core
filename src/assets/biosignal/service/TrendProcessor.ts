@@ -294,6 +294,24 @@ export default class TrendProcessor {
     }
 
     /**
+     * Compute a single epoch with its qualifications: null when the epoch has no values, as a gap epoch has none, and
+     * {@link EPOCH_UNAVAILABLE} when its signal cannot be read yet.
+     * @param name - Name of the trend registered with `setupTrend`.
+     * @param epochIndex - Absolute index of the epoch within the trend.
+     */
+    protected async _computeEpoch (
+        name: string,
+        epochIndex: number,
+    ): Promise<BiosignalTrendEpoch | null | typeof EPOCH_UNAVAILABLE> {
+        const quality: BiosignalTrendEpochQuality = {}
+        const signal = await this._computeTrendEpochValues(name, epochIndex, quality)
+        if (signal === null || signal === EPOCH_UNAVAILABLE) {
+            return signal
+        }
+        return { epochIndex, quality, signal, totalEpochs: 0 }
+    }
+
+    /**
      * Compute one pdBSI epoch:
      *   pdBSI = mean over pairs of |P_R − P_L| / (P_R + P_L)
      * where P is total power in the configured band for one electrode of the pair.
@@ -377,254 +395,6 @@ export default class TrendProcessor {
             return null
         }
         return [total / nPairs]
-    }
-
-    /**
-     * Returns true when the epoch `[startRec, endRec]` (both in recording time) overlaps
-     * any interruption. Epochs that touch a gap boundary are also considered gap epochs
-     * because partial-epoch aEEG computation produces unreliable bandpass results.
-     */
-    protected _epochOverlapsGap (startRec: number, endRec: number): boolean {
-        let priorGapTotal = 0
-        for (const [dataStart, duration] of this._interruptions) {
-            const gapStartRec = dataStart + priorGapTotal
-            const gapEndRec = gapStartRec + duration
-            if (gapStartRec >= endRec) {
-                break
-            }
-            if (startRec < gapEndRec) {
-                return true
-            }
-            priorGapTotal += duration
-        }
-        return false
-    }
-
-    /**
-     * Total interruption time (seconds) that falls strictly before `recordingTime`.
-     * Used to convert a recording-time position to its data-time equivalent.
-     * Returns 0 when there are no interruptions.
-     */
-    protected _getInterruptionTimeBefore (recordingTime: number): number {
-        let total = 0
-        for (const [dataStart, duration] of this._interruptions) {
-            const gapStartRec = dataStart + total
-            if (recordingTime <= gapStartRec) {
-                break
-            }
-            if (recordingTime < gapStartRec + duration) {
-                break  // inside the gap — don't count it as completed
-            }
-            total += duration
-        }
-        return total
-    }
-
-    /**
-     * Integrate raw FFT power across `[band[0]..band[1])` Hz. The output range is in the
-     * same units as `fftOut[k]² + fftOut[k+1]²` — adequate for ratio formulas where the
-     * absolute scale cancels.
-     */
-    protected _integrateBandPower (
-        fftOut: Float64Array,
-        fftSize: number,
-        inputSr: number,
-        band: [number, number],
-    ): number {
-        const half = fftSize >>> 1
-        const k0 = Math.max(0, Math.min(half, Math.round(band[0] * fftSize / inputSr)))
-        const k1 = Math.max(k0 + 1, Math.min(half, Math.round(band[1] * fftSize / inputSr)))
-        let p = 0
-        for (let k = k0; k < k1; k++) {
-            const idx = k * 2
-            p += fftOut[idx] * fftOut[idx] + fftOut[idx + 1] * fftOut[idx + 1]
-        }
-        return p
-    }
-
-    /**
-     * Total power in `band` for one channel's epoch slice. Applies the pre-filter and
-     * (optional) CAR subtraction, runs the cached FFT, and integrates raw bin power
-     * across the band. Returns `null` when the slice is empty.
-     */
-    protected _pdbsiBandPower (
-        allSignals: Float32Array[],
-        channelIdx: number,
-        startSample: number,
-        sliceLen: number,
-        carSlice: Float32Array | null,
-        preFilter: SOSFilter,
-        padded: Float32Array,
-        epochBuf: Float32Array,
-        fft: FFT,
-        hann: Float64Array,
-        fftOut: Float64Array,
-        inputSr: number,
-        band: [number, number],
-    ): number | null {
-        const sig = allSignals[channelIdx]
-        if (!sig?.length) {
-            return null
-        }
-        const s0 = Math.max(0, startSample)
-        const s1 = Math.min(sig.length, startSample + sliceLen)
-        if (s0 >= sig.length || s1 <= 0) {
-            return null
-        }
-        const span = s1 - s0
-        const view = epochBuf.subarray(0, span)
-        if (carSlice && carSlice.length === sliceLen) {
-            const offset = s0 - startSample
-            for (let i = 0; i < span; i++) {
-                view[i] = sig[s0 + i] - carSlice[offset + i]
-            }
-        } else {
-            for (let i = 0; i < span; i++) {
-                view[i] = sig[s0 + i]
-            }
-        }
-        // Subtract the per-channel epoch mean. CAR removes the common DC across channels but
-        // leaves each electrode's individual offset; the 0.5 Hz HP can't fully settle that
-        // offset within one epoch, and the residual leaks through the FFT making every channel
-        // contribute near-identical band power — collapsing pdBSI to ~0 regardless of asymmetry.
-        let sum = 0
-        for (let i = 0; i < span; i++) sum += view[i]
-        const mean = sum / span
-        for (let i = 0; i < span; i++) view[i] -= mean
-        const filtered = preFilter.filtfilt(view)
-        padded.fill(0)
-        const copyLen = Math.min(filtered.length, fft.size)
-        for (let i = 0; i < copyLen; i++) {
-            padded[i] = filtered[i]
-        }
-        fft.forward(padded, fftOut, hann)
-        return this._integrateBandPower(fftOut, fft.size, inputSr, band)
-    }
-
-    /** Set the cancellation flag; the loop exits before the next epoch starts. */
-    cancelTrendComputation (name: string) {
-        if (this._trends.has(name)) {
-            this._cancelledTrends.add(name)
-        }
-    }
-
-    /**
-     * Run the full computation loop for the given trend, posting a `'trend-epoch'`
-     * message for each completed epoch and a `'trend-complete'` message when done.
-     * Cancellation is cooperative: check between epochs via `cancelTrendComputation`.
-     *
-     * An epoch whose signal cannot be read yet ends the loop there: `'trend-complete'` then carries
-     * `computedUpTo`, the end in seconds of the last epoch before it, for the caller to resume from.
-     * Passing over it instead would leave a hole the caller has no way to tell from a computed epoch.
-     *
-     * @param name - Trend name registered with {@link setupTrend}.
-     * @param range - Optional `[start, end]` in seconds; defaults to the full recording.
-     */
-    async computeTrend (name: string, range?: number[]): Promise<boolean> {
-        const trendProps = this._trends.get(name)
-        if (!trendProps) {
-            Log.error(`Cannot compute trend '${name}': not registered.`, SCOPE)
-            this._postMessage({ action: 'trend-error', name, error: 'Trend has not been set up.' })
-            return false
-        }
-        // Assign a monotonically increasing session ID to this computation. Any running
-        // loop for the same trend name will see a newer session on its next yield and exit
-        // without posting further results — closing the race where cancel is processed
-        // *after* the old loop has already resumed from its yield point and cleared the
-        // cancel flag itself.
-        const mySession = (this._trendSessions.get(name) ?? 0) + 1
-        this._trendSessions.set(name, mySession)
-        this._cancelledTrends.delete(name)
-        const epochLength = trendProps.epochLength
-        const step = resolveTrendEpochStep(epochLength, trendProps.epochStep)
-        const rangeStart = Math.max(0, range?.[0] ?? 0)
-        const rangeEnd = Math.min(range?.[1] ?? this._totalRecordingLength, this._totalRecordingLength)
-        const [firstEpoch, endEpoch] = trendEpochRange(
-            [rangeStart, rangeEnd], this._totalRecordingLength, epochLength, step
-        )
-        const totalEpochs = endEpoch - firstEpoch
-
-        const yieldToEventLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-
-        let workDone = 0  // count only non-gap epochs for yield throttling
-        for (let i = 0; i < totalEpochs; i++) {
-            if (this._cancelledTrends.has(name)) {
-                Log.debug(`Trend '${name}' cancelled at epoch ${i}/${totalEpochs}.`, SCOPE)
-                this._cancelledTrends.delete(name)
-                this._postMessage({ action: 'trend-cancelled', name })
-                return false
-            }
-            // Session check: a newer computeTrend call has started for this trend.
-            // Exit silently — the new computation is now the authoritative one.
-            if (this._trendSessions.get(name) !== mySession) {
-                Log.debug(`Trend '${name}' session ${mySession} superseded at epoch ${i}/${totalEpochs}.`, SCOPE)
-                return false
-            }
-            const epochIndex = firstEpoch + i
-            const epoch = await this._computeEpoch(name, epochIndex)
-            if (epoch === EPOCH_UNAVAILABLE) {
-                if (this._trendSessions.get(name) !== mySession) {
-                    return false
-                }
-                // Everything before this epoch is computed; the caller resumes here once more signal is cached.
-                const computedUpTo = (epochIndex - 1) * step + epochLength
-                Log.debug(`Trend '${name}' stopped at epoch ${epochIndex}: its signal is not readable yet.`, SCOPE)
-                this._postMessage({ action: 'trend-complete', name, totalEpochs, computedUpTo })
-                return true
-            }
-            if (epoch !== null) {
-                this._postMessage({
-                    action: 'trend-epoch',
-                    name,
-                    epoch: { ...epoch, totalEpochs },
-                })
-                // Yield only after actual computation work — gap epochs (null) are
-                // skipped cheaply and must not inflate the yield counter, otherwise
-                // a large recording gap causes thousands of unnecessary async yields
-                // that pause the trend for seconds.
-                workDone++
-                if (workDone % YIELD_EVERY === 0) {
-                    await yieldToEventLoop()
-                }
-            }
-        }
-        // Final session guard: the loop finished but a new computation started on the
-        // last iteration's yield. Don't post trend-complete for a superseded run.
-        if (this._trendSessions.get(name) !== mySession) {
-            Log.debug(`Trend '${name}' session ${mySession} superseded after loop completion.`, SCOPE)
-            return false
-        }
-        this._postMessage({ action: 'trend-complete', name, totalEpochs })
-        return true
-    }
-
-    /**
-     * Compute a single epoch together with the qualifications that apply to it, or null when the
-     * epoch produced no values.
-     * @param name - Name of the trend registered with `setupTrend`.
-     * @param epochIndex - Absolute index of the epoch within the trend.
-     */
-    async computeTrendEpoch (name: string, epochIndex: number): Promise<BiosignalTrendEpoch | null> {
-        const epoch = await this._computeEpoch(name, epochIndex)
-        return epoch === EPOCH_UNAVAILABLE ? null : epoch
-    }
-
-    /**
-     * Compute a single epoch with its qualifications: null when the epoch has no values, as a gap epoch has none, and
-     * {@link EPOCH_UNAVAILABLE} when its signal cannot be read yet.
-     * @param name - Name of the trend registered with `setupTrend`.
-     * @param epochIndex - Absolute index of the epoch within the trend.
-     */
-    protected async _computeEpoch (
-        name: string,
-        epochIndex: number,
-    ): Promise<BiosignalTrendEpoch | null | typeof EPOCH_UNAVAILABLE> {
-        const quality: BiosignalTrendEpochQuality = {}
-        const signal = await this._computeTrendEpochValues(name, epochIndex, quality)
-        if (signal === null || signal === EPOCH_UNAVAILABLE) {
-            return signal
-        }
-        return { epochIndex, quality, signal, totalEpochs: 0 }
     }
 
     /**
@@ -872,6 +642,236 @@ export default class TrendProcessor {
         }
         Log.error(`Unsupported trend type '${trendProps.derivation.type}' for trend '${name}'.`, SCOPE)
         return null
+    }
+
+    /**
+     * Returns true when the epoch `[startRec, endRec]` (both in recording time) overlaps
+     * any interruption. Epochs that touch a gap boundary are also considered gap epochs
+     * because partial-epoch aEEG computation produces unreliable bandpass results.
+     */
+    protected _epochOverlapsGap (startRec: number, endRec: number): boolean {
+        let priorGapTotal = 0
+        for (const [dataStart, duration] of this._interruptions) {
+            const gapStartRec = dataStart + priorGapTotal
+            const gapEndRec = gapStartRec + duration
+            if (gapStartRec >= endRec) {
+                break
+            }
+            if (startRec < gapEndRec) {
+                return true
+            }
+            priorGapTotal += duration
+        }
+        return false
+    }
+
+    /**
+     * Total interruption time (seconds) that falls strictly before `recordingTime`.
+     * Used to convert a recording-time position to its data-time equivalent.
+     * Returns 0 when there are no interruptions.
+     */
+    protected _getInterruptionTimeBefore (recordingTime: number): number {
+        let total = 0
+        for (const [dataStart, duration] of this._interruptions) {
+            const gapStartRec = dataStart + total
+            if (recordingTime <= gapStartRec) {
+                break
+            }
+            if (recordingTime < gapStartRec + duration) {
+                break  // inside the gap — don't count it as completed
+            }
+            total += duration
+        }
+        return total
+    }
+
+    /**
+     * Integrate raw FFT power across `[band[0]..band[1])` Hz. The output range is in the
+     * same units as `fftOut[k]² + fftOut[k+1]²` — adequate for ratio formulas where the
+     * absolute scale cancels.
+     */
+    protected _integrateBandPower (
+        fftOut: Float64Array,
+        fftSize: number,
+        inputSr: number,
+        band: [number, number],
+    ): number {
+        const half = fftSize >>> 1
+        const k0 = Math.max(0, Math.min(half, Math.round(band[0] * fftSize / inputSr)))
+        const k1 = Math.max(k0 + 1, Math.min(half, Math.round(band[1] * fftSize / inputSr)))
+        let p = 0
+        for (let k = k0; k < k1; k++) {
+            const idx = k * 2
+            p += fftOut[idx] * fftOut[idx] + fftOut[idx + 1] * fftOut[idx + 1]
+        }
+        return p
+    }
+
+    /**
+     * Total power in `band` for one channel's epoch slice. Applies the pre-filter and
+     * (optional) CAR subtraction, runs the cached FFT, and integrates raw bin power
+     * across the band. Returns `null` when the slice is empty.
+     */
+    protected _pdbsiBandPower (
+        allSignals: Float32Array[],
+        channelIdx: number,
+        startSample: number,
+        sliceLen: number,
+        carSlice: Float32Array | null,
+        preFilter: SOSFilter,
+        padded: Float32Array,
+        epochBuf: Float32Array,
+        fft: FFT,
+        hann: Float64Array,
+        fftOut: Float64Array,
+        inputSr: number,
+        band: [number, number],
+    ): number | null {
+        const sig = allSignals[channelIdx]
+        if (!sig?.length) {
+            return null
+        }
+        const s0 = Math.max(0, startSample)
+        const s1 = Math.min(sig.length, startSample + sliceLen)
+        if (s0 >= sig.length || s1 <= 0) {
+            return null
+        }
+        const span = s1 - s0
+        const view = epochBuf.subarray(0, span)
+        if (carSlice && carSlice.length === sliceLen) {
+            const offset = s0 - startSample
+            for (let i = 0; i < span; i++) {
+                view[i] = sig[s0 + i] - carSlice[offset + i]
+            }
+        } else {
+            for (let i = 0; i < span; i++) {
+                view[i] = sig[s0 + i]
+            }
+        }
+        // Subtract the per-channel epoch mean. CAR removes the common DC across channels but
+        // leaves each electrode's individual offset; the 0.5 Hz HP can't fully settle that
+        // offset within one epoch, and the residual leaks through the FFT making every channel
+        // contribute near-identical band power — collapsing pdBSI to ~0 regardless of asymmetry.
+        let sum = 0
+        for (let i = 0; i < span; i++) sum += view[i]
+        const mean = sum / span
+        for (let i = 0; i < span; i++) view[i] -= mean
+        const filtered = preFilter.filtfilt(view)
+        padded.fill(0)
+        const copyLen = Math.min(filtered.length, fft.size)
+        for (let i = 0; i < copyLen; i++) {
+            padded[i] = filtered[i]
+        }
+        fft.forward(padded, fftOut, hann)
+        return this._integrateBandPower(fftOut, fft.size, inputSr, band)
+    }
+
+    /** Set the cancellation flag; the loop exits before the next epoch starts. */
+    cancelTrendComputation (name: string) {
+        if (this._trends.has(name)) {
+            this._cancelledTrends.add(name)
+        }
+    }
+
+    /**
+     * Run the full computation loop for the given trend, posting a `'trend-epoch'`
+     * message for each completed epoch and a `'trend-complete'` message when done.
+     * Cancellation is cooperative: check between epochs via `cancelTrendComputation`.
+     *
+     * An epoch whose signal cannot be read yet ends the loop there: `'trend-complete'` then carries
+     * `computedUpTo`, the end in seconds of the last epoch before it, for the caller to resume from.
+     * Passing over it instead would leave a hole the caller has no way to tell from a computed epoch.
+     *
+     * @param name - Trend name registered with {@link setupTrend}.
+     * @param range - Optional `[start, end]` in seconds; defaults to the full recording.
+     */
+    async computeTrend (name: string, range?: number[]): Promise<boolean> {
+        const trendProps = this._trends.get(name)
+        if (!trendProps) {
+            Log.error(`Cannot compute trend '${name}': not registered.`, SCOPE)
+            this._postMessage({ action: 'trend-error', name, error: 'Trend has not been set up.' })
+            return false
+        }
+        // Assign a monotonically increasing session ID to this computation. Any running
+        // loop for the same trend name will see a newer session on its next yield and exit
+        // without posting further results — closing the race where cancel is processed
+        // *after* the old loop has already resumed from its yield point and cleared the
+        // cancel flag itself.
+        const mySession = (this._trendSessions.get(name) ?? 0) + 1
+        this._trendSessions.set(name, mySession)
+        this._cancelledTrends.delete(name)
+        const epochLength = trendProps.epochLength
+        const step = resolveTrendEpochStep(epochLength, trendProps.epochStep)
+        const rangeStart = Math.max(0, range?.[0] ?? 0)
+        const rangeEnd = Math.min(range?.[1] ?? this._totalRecordingLength, this._totalRecordingLength)
+        const [firstEpoch, endEpoch] = trendEpochRange(
+            [rangeStart, rangeEnd], this._totalRecordingLength, epochLength, step
+        )
+        const totalEpochs = endEpoch - firstEpoch
+
+        const yieldToEventLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+        let workDone = 0  // count only non-gap epochs for yield throttling
+        for (let i = 0; i < totalEpochs; i++) {
+            if (this._cancelledTrends.has(name)) {
+                Log.debug(`Trend '${name}' cancelled at epoch ${i}/${totalEpochs}.`, SCOPE)
+                this._cancelledTrends.delete(name)
+                this._postMessage({ action: 'trend-cancelled', name })
+                return false
+            }
+            // Session check: a newer computeTrend call has started for this trend.
+            // Exit silently — the new computation is now the authoritative one.
+            if (this._trendSessions.get(name) !== mySession) {
+                Log.debug(`Trend '${name}' session ${mySession} superseded at epoch ${i}/${totalEpochs}.`, SCOPE)
+                return false
+            }
+            const epochIndex = firstEpoch + i
+            const epoch = await this._computeEpoch(name, epochIndex)
+            if (epoch === EPOCH_UNAVAILABLE) {
+                if (this._trendSessions.get(name) !== mySession) {
+                    return false
+                }
+                // Everything before this epoch is computed; the caller resumes here once more signal is cached.
+                const computedUpTo = (epochIndex - 1) * step + epochLength
+                Log.debug(`Trend '${name}' stopped at epoch ${epochIndex}: its signal is not readable yet.`, SCOPE)
+                this._postMessage({ action: 'trend-complete', name, totalEpochs, computedUpTo })
+                return true
+            }
+            if (epoch !== null) {
+                this._postMessage({
+                    action: 'trend-epoch',
+                    name,
+                    epoch: { ...epoch, totalEpochs },
+                })
+                // Yield only after actual computation work — gap epochs (null) are
+                // skipped cheaply and must not inflate the yield counter, otherwise
+                // a large recording gap causes thousands of unnecessary async yields
+                // that pause the trend for seconds.
+                workDone++
+                if (workDone % YIELD_EVERY === 0) {
+                    await yieldToEventLoop()
+                }
+            }
+        }
+        // Final session guard: the loop finished but a new computation started on the
+        // last iteration's yield. Don't post trend-complete for a superseded run.
+        if (this._trendSessions.get(name) !== mySession) {
+            Log.debug(`Trend '${name}' session ${mySession} superseded after loop completion.`, SCOPE)
+            return false
+        }
+        this._postMessage({ action: 'trend-complete', name, totalEpochs })
+        return true
+    }
+
+    /**
+     * Compute a single epoch together with the qualifications that apply to it, or null when the
+     * epoch produced no values.
+     * @param name - Name of the trend registered with `setupTrend`.
+     * @param epochIndex - Absolute index of the epoch within the trend.
+     */
+    async computeTrendEpoch (name: string, epochIndex: number): Promise<BiosignalTrendEpoch | null> {
+        const epoch = await this._computeEpoch(name, epochIndex)
+        return epoch === EPOCH_UNAVAILABLE ? null : epoch
     }
 
     async destroy () {

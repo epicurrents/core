@@ -84,6 +84,13 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         timedOut: boolean,
         timeout: unknown,
     }[]
+    /**
+     * The actual block duration in seconds chosen for the rolling cache, computed adaptively
+     * from the channel sample rates and `maxLoadCacheSize` budget. Used by {@link setupMutex}
+     * to size the mutex's signal buffers at `samplingRate × 3 × _blockDuration` per channel.
+     * Set by {@link _buildDataBlocks}; 0 before that runs.
+     */
+    protected _blockDuration = 0
     /** Ongoing cache process. */
     protected _cacheProcesses = [] as SignalCacheProcess[]
     /** Number of data units to load as a chunk. */
@@ -177,6 +184,10 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     } | null = null
     /** Loading process start time (for debugging). */
     protected _startTime = 0
+    /** A method to pass update messages to the main thread. */
+    protected _updateCallback = null as ((update: { [prop: string]: unknown }) => void) | null
+    /** File data url. */
+    protected _url = ''
     /**
      * True when the recording is large enough that the rolling-window cache must be used (i.e.
      * the full recording cannot fit in memory at the configured cache size). Set by
@@ -194,17 +205,7 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
      * enqueueing further work, so two racing view requests can never interleave their ops.
      */
     protected _viewRequestGen = 0
-    /**
-     * The actual block duration in seconds chosen for the rolling cache, computed adaptively
-     * from the channel sample rates and `maxLoadCacheSize` budget. Used by {@link setupMutex}
-     * to size the mutex's signal buffers at `samplingRate × 3 × _blockDuration` per channel.
-     * Set by {@link _buildDataBlocks}; 0 before that runs.
-     */
-    protected _blockDuration = 0
-    /** A method to pass update messages to the main thread. */
-    protected _updateCallback = null as ((update: { [prop: string]: unknown }) => void) | null
-    /** File data url. */
-    protected _url = ''
+
     /** Settings must be kept up-to-date with the main application. */
     SETTINGS: AppSettings
 
@@ -221,6 +222,277 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     }
 
     /**
+     * Record a part the full-load path has written, merging it with the parts it overlaps or touches.
+     * @param start - Start of the part in cache time.
+     * @param end - End of the part in cache time.
+     */
+    protected _addLoadedPart (start: number, end: number) {
+        if (!(end > start)) {
+            return
+        }
+        // Part bounds are products of record indices and the unit duration, so two parts that meet can disagree in
+        // the last bits.
+        const tolerance = 1e-6
+        const merged = [] as [number, number][]
+        let part: [number, number] = [start, end]
+        for (const loaded of this._loadedParts) {
+            if (loaded[1] < part[0] - tolerance || loaded[0] > part[1] + tolerance) {
+                merged.push(loaded)
+            } else {
+                part = [Math.min(part[0], loaded[0]), Math.max(part[1], loaded[1])]
+            }
+        }
+        merged.push(part)
+        merged.sort((a, b) => a[0] - b[0])
+        this._loadedParts = merged
+    }
+
+    /**
+     * Negate the samples of every signal that the recording header marks as stored with an
+     * inverted phase.
+     *
+     * Correcting the freshly decoded samples is what keeps the rest of the application ignorant of
+     * the inversion: they are corrected before they enter the cache, so raw display, montage
+     * derivations, trends and measurements all read the corrected signal. `signals` is indexed in
+     * step with the header's signals, which holds at the one place this is called from.
+     */
+    protected _applyPolarityCorrection (signals: SignalCachePart['signals']) {
+        if (!this._header) {
+            return
+        }
+        for (let i=0; i<signals.length; i++) {
+            if (!this._header.signals[i]?.invertPolarity) {
+                continue
+            }
+            const data = signals[i].data
+            for (let j=0; j<data.length; j++) {
+                data[j] = -data[j]
+            }
+        }
+    }
+
+    /**
+     * Resolve once `range` is in the cache for `slide`'s window, or once the slide has settled,
+     * whichever comes first. The part of a block holding the range is enough; the rest of the
+     * window is not waited for.
+     * @param slide - The slide that puts the range's window in place.
+     * @param range - The range to wait for, in recording time.
+     */
+    protected async _awaitSlideCoverage (slide: NonNullable<GenericSignalReader['_pendingSlide']>, range: number[]) {
+        while (!slide.settled) {
+            if (slide.invalidated && await this._isRangeCached(range)) {
+                return
+            }
+            if (slide.settled) {
+                // Settled while the coverage test awaited; its notification has already gone out.
+                return
+            }
+            await new Promise<void>((resolve) => {
+                const listener = () => {
+                    slide.listeners.delete(listener)
+                    resolve()
+                }
+                slide.listeners.add(listener)
+            })
+        }
+    }
+
+    /**
+     * Partition the recording into fixed-duration data blocks and decide whether the rolling-window
+     * cache strategy applies. Idempotent: re-running with the same recording dimensions produces the
+     * same table.
+     *
+     * After this method runs:
+     * - {@link _dataBlocks} contains one entry per block of `dataBlockDuration` seconds, in data-time
+     *   (gap-exclusive). The final block may be shorter if the recording length is not a multiple of
+     *   the block duration. Each entry has `data = null` initially.
+     * - {@link _maxDataBlocks} is the maximum number of blocks that can be held in memory at once,
+     *   given the configured `maxLoadCacheSize` and the per-second byte rate of the recording.
+     * - {@link _useRolling} is `true` only when the full recording cannot fit in the cache. When
+     *   `false` the existing full-load path is used and the block table is informational only.
+     *
+     * Block sizing is in data-time, not wall-clock time, so EDF+D interruptions do not shrink or
+     * stretch blocks. The four-case dispatch in `cacheSignals` uses these block bounds to decide
+     * which block(s) to load or evict as the active view crosses boundaries.
+     */
+    protected _buildDataBlocks () {
+        this._dataBlocks.length = 0
+        if (!this._header || !this._dataUnitDuration || !this._dataUnitCount || !this._dataUnitSize) {
+            // Recording dimensions not yet known; nothing to partition.
+            this._maxDataBlocks = 0
+            this._useRolling = false
+            return
+        }
+        const blockDurationCap = this.SETTINGS.app.dataBlockDuration || 3600
+        const maxCacheBytes = this.SETTINGS.app.maxLoadCacheSize || 0
+        const conversionFactor = 4 / this._dataEncoding.BYTES_PER_ELEMENT
+        const totalSignalDataSize = this._dataUnitSize * this._dataUnitCount * conversionFactor
+        // Compute the adaptive block duration. Goal: 3 blocks of `blockDuration` seconds must fit in
+        // ~95 % of `maxLoadCacheSize` worth of channel sample bytes, then clamp to a usable range.
+        // The 5 % margin covers the per-channel and per-mutex metadata overhead so the SAB never
+        // exactly fills, which can fail `setDataArrays` on integer rounding.
+        const bytesPerSecond = this._header.signals.reduce(
+            (total, sig) => total + (sig.modality === 'annotation' ? 0 : sig.samplingRate * 4),
+            0
+        )
+        const idealBlockDuration = bytesPerSecond > 0
+            ? Math.floor(maxCacheBytes * 0.95 / (3 * bytesPerSecond))
+            : blockDurationCap
+        // Hard floor of 60 s — going lower makes block transitions fire too frequently to be useful.
+        // Soft ceiling at `dataBlockDuration` setting (default 60 min) — blocks much larger than the
+        // user's view page don't help and just delay individual block loads.
+        const ROLLING_BLOCK_FLOOR = 60
+        const blockDuration = Math.max(ROLLING_BLOCK_FLOOR, Math.min(blockDurationCap, idealBlockDuration))
+        // Round block size up to the next whole number of data records so block boundaries align
+        // with record boundaries — that's what `Range:` requests can address atomically.
+        const recordsPerBlock = Math.max(1, Math.ceil(blockDuration / this._dataUnitDuration))
+        const blockSeconds = recordsPerBlock * this._dataUnitDuration
+        const blockBytes = recordsPerBlock * this._dataUnitSize
+        this._blockDuration = blockSeconds
+        const totalBlocks = Math.ceil(this._dataUnitCount / recordsPerBlock)
+        for (let i = 0; i < totalBlocks; i++) {
+            const startRecord = i * recordsPerBlock
+            const endRecord = Math.min(startRecord + recordsPerBlock, this._dataUnitCount)
+            this._dataBlocks.push({
+                startRecord,
+                endRecord,
+                startTime: startRecord * this._dataUnitDuration,
+                endTime: endRecord * this._dataUnitDuration,
+                startBytePos: this._dataOffset + startRecord * this._dataUnitSize,
+                endBytePos: this._dataOffset + endRecord * this._dataUnitSize,
+                data: null,
+                loaded: false,
+            })
+        }
+        const blockSignalDataSize = blockBytes * conversionFactor
+        if (maxCacheBytes >= totalSignalDataSize) {
+            // Full-load path: pretend the cache can hold every block.
+            this._maxDataBlocks = totalBlocks
+            this._useRolling = false
+        } else {
+            // Rolling path. The window is a fixed THREE blocks — the same count the mutex buffer is
+            // sized for (`_blockDuration * 3` in setupMutex) and that the resource's memory budget
+            // requests from the manager (`3 * blockDuration` per channel). `_maxDataBlocks` MUST
+            // match that allocation, otherwise `_slideToBlock` builds a window narrower than the
+            // buffer and the shrink logic pushes the centre block to the window edge — the cache
+            // then loads ahead of (or behind) the view. `blockDuration` was already chosen so three
+            // blocks fit in ~95 % of the budget, so three always fit; deriving the count from a
+            // second `floor(maxCacheBytes / blockSignalDataSize)` formula (rounded-up block size vs.
+            // full budget) is what previously produced a stray 2 on some recordings.
+            this._maxDataBlocks = Math.min(ROLLING_WINDOW_BLOCKS, totalBlocks)
+            this._useRolling = true
+            // Diagnostic only: how many blocks the raw budget would hold. If this drops below the
+            // window size the adaptive block duration hit its 60 s floor and the budget is genuinely
+            // too small — a misconfiguration the failsafe elsewhere should have refused.
+            const budgetBlocks = Math.max(0, Math.floor(maxCacheBytes / blockSignalDataSize))
+            if (budgetBlocks < ROLLING_WINDOW_BLOCKS) {
+                Log.warn(
+                    `Cache size ${maxCacheBytes} bytes fits only ${budgetBlocks} block(s) of ` +
+                    `${blockSeconds.toFixed(1)} s each for this recording; the rolling window needs ` +
+                    `${ROLLING_WINDOW_BLOCKS}.`,
+                    SCOPE
+                )
+            }
+        }
+        // TODO: Remove once rolling window cache is implemented.
+        Log.info(
+            `Partitioned recording into ${totalBlocks} block(s) of ${recordsPerBlock} record(s) ` +
+            `(${blockSeconds.toFixed(1)} s each, ideal=${idealBlockDuration}s cap=${blockDurationCap}s); ` +
+            `max ${this._maxDataBlocks} concurrent in cache, rolling=${this._useRolling}.`,
+            SCOPE
+        )
+    }
+
+    /**
+     * Build the queue ops that move the rolling window to `win`: one `invalidate` op (mutex
+     * range update + block-table eviction; a same-range update short-circuits inside
+     * {@link BiosignalMutex.setSignalRange}) followed by one abortable, timeout-guarded `load`
+     * op per target block that is not resident. Load failures push the block index onto
+     * `failures`; an abort (supersession) pushes nothing. The ops are built, not enqueued —
+     * the caller enqueues them together with whatever completion op it needs.
+     */
+    protected _buildSlideOps (
+        win: { firstIdx: number, secondIdx: number, rangeStart: number, rangeEnd: number },
+        stream: string,
+        settleSuperseded: () => void,
+        failures: number[],
+    ): ReaderOp[] {
+        const ops: ReaderOp[] = [{
+            kind: 'invalidate',
+            stream,
+            settleSuperseded,
+            run: async () => {
+                // For a forward slide (rangeStart > oldStart) the mutex shifts in-window data
+                // down to position 0; for a backward slide (rangeEnd < oldEnd) it shifts data up.
+                await this._mutex?.setSignalRange(win.rangeStart, win.rangeEnd)
+                for (let i = 0; i < this._dataBlocks.length; i++) {
+                    if (i < win.firstIdx || i > win.secondIdx) {
+                        this._evictBlock(i)
+                    }
+                }
+            },
+        }]
+        for (let i = win.firstIdx; i <= win.secondIdx; i++) {
+            if (this._dataBlocks[i].loaded) {
+                continue
+            }
+            const idx = i
+            ops.push({
+                kind: 'load',
+                stream,
+                settleSuperseded,
+                run: async (signal) => {
+                    // Merge the op's supersede signal with the per-load timeout so neither a
+                    // superseded target nor a hung fetch can hold the queue.
+                    const merged = new AbortController()
+                    const onAbort = () => merged.abort()
+                    signal.addEventListener('abort', onAbort)
+                    const timeout = setTimeout(onAbort, GenericSignalReader.LOAD_BLOCK_TIMEOUT)
+                    try {
+                        const ok = await this._loadBlock(idx, merged.signal)
+                        if (!ok && !signal.aborted) {
+                            failures.push(idx)
+                        }
+                    } finally {
+                        clearTimeout(timeout as unknown as number)
+                        signal.removeEventListener('abort', onAbort)
+                    }
+                },
+            })
+        }
+        return ops
+    }
+
+    /**
+     * The range the cache holds, in recording time. `getSignalUpdatedRange()` returns positions
+     * within the cache buffer; when the rolling cache has slid past time 0 the absolute range is
+     * offset by the cache range's start, which is 0 on the full-cache path.
+     */
+    protected async _cachedRecordingRange (): Promise<[number, number]> {
+        const updated = await this.getSignalUpdatedRange()
+        const cacheRange = await this._getSignalCacheRange()
+        // Progress reports in recording time — see `_cacheRangeToRecordingRange` for why.
+        return this._cacheRangeToRecordingRange(cacheRange.start + updated.start, cacheRange.start + updated.end)
+    }
+
+    /**
+     * Convert a cache-time (gap-exclusive) range to recording time for progress reporting.
+     * `signalCacheStatus` consumers — the navigator's cache display, view-coverage checks —
+     * compare against recording-time view positions; on a discontinuous file the raw cache-time
+     * range lags recording time by the accumulated interruption total, which shows up as the
+     * cache display "falling behind" the actually covered span. Values are clamped to the data
+     * length before conversion; a failed conversion falls back to the raw value.
+     */
+    protected _cacheRangeToRecordingRange (start: number, end: number): [number, number] {
+        const convert = (time: number) => {
+            const clamped = Math.max(0, Math.min(time, this._totalDataLength))
+            const converted = this._cacheTimeToRecordingTime(clamped)
+            return converted === NUMERIC_ERROR_VALUE ? time : converted
+        }
+        return [convert(start), convert(end)]
+    }
+
+    /**
      * Cancel an ongoing file loading process.
      */
     protected _cancelLoading () {
@@ -230,265 +502,57 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         this._file = null
         this._filePos = 0
     }
+
     /**
-     * Wrap up after file loading has finished.
+     * Enqueue a coordinated read of `range` on the operation queue and resolve with its result:
+     * the read part, null on a read failure, or the string 'superseded' when a newer same-stream
+     * request dropped the op before it ran.
      */
-    protected _finishLoading () {
-        // Log message
-        const loadTime = ((Date.now() - this._startTime)/1000).toFixed(2)
-        Log.debug(`File loading complete, ${this._filePos} bytes loaded in ${loadTime} seconds.`, SCOPE)
-        this._chunkLoadSize = 0
-        this._file = null
-        this._filePos = 0
-    }
-    /**
-     * Load the next part from the cached file.
-     */
-    protected _loadNextPart () {
-        if (!this._file) {
-            return
-        }
-        const partEnd = this._file.length > this._filePos + this._chunkLoadSize
-                        ? this._filePos + this._chunkLoadSize
-                        : this._file.length
-        if (
-            this._file.start > this._filePos ||
-            (this._file.length - this._file.start + this._filePos) < partEnd
-        ) {
-            Log.error(`Requested file part has not been cached.`, SCOPE)
-        }
-        this._filePos = partEnd
-    }
-    /**
-     * Read the next signal part starting from the given record index and cache it.
-     * @param start - Data record to start from (inclusive).
-     * @param process - Optional cache process to continue with this part.
-     * @returns Index of the next data record to load or NUMERIC_ERROR_VALUE if an error occurred.
-     */
-    async _readAndCachePart (start: number, process?: SignalCacheProcess): Promise<number> {
-        // Check that cache and all required parameters are set.
-        if (
-            !this._dataUnitDuration || !this._dataUnitCount || !this._dataUnitSize || !this._totalRecordingLength ||
-            !this._cache
-        ) {
-            Log.warn(`Could not load and cache part, recording or cache was not set up.`, SCOPE)
-            return NUMERIC_ERROR_VALUE
-        }
-        if (start < 0 || start*this._dataUnitDuration >= this._totalRecordingLength) {
-            Log.warn(`Could not load and cache part, start position was out of range.`, SCOPE)
-            return NUMERIC_ERROR_VALUE
-        }
-        const dataChunkRecords = Math.max(
-            Math.floor(this.SETTINGS.app.dataChunkSize/this._dataUnitSize),
-            1 // Always load at least one record at a time.
-        )
-        const startRecord = start // this.timeToDataRecordIndex(start)
-        const finalRecord = process ? process.target.end/this._dataUnitDuration
-                                    : this._dataUnitCount
-        let nextRecord = Math.min(
-            startRecord + dataChunkRecords,
-            finalRecord
-        )
-        if (nextRecord === startRecord) {
-            Log.debug(`Loading complete at record index ${nextRecord}.`, SCOPE)
-            // End of the line.
-            return nextRecord
-        }
-        try {
-            const startTime = this._dataUnitIndexToTime(startRecord)
-            const endTime = this._dataUnitIndexToTime(nextRecord)
-            const newSignals = await this._readSignalPart(startTime, endTime)
-            if (newSignals) {
-                this._finaliseSignalPart(newSignals)
+    protected _enqueueRead (
+        range: number[],
+        config: ConfigChannelFilter | undefined,
+        stream: string,
+    ): Promise<SignalCachePart | null | 'superseded'> {
+        return new Promise((resolve) => {
+            let settled = false
+            const settle = (value: SignalCachePart | null | 'superseded') => {
+                if (!settled) {
+                    settled = true
+                    resolve(value)
+                }
             }
-            // Check that some signals were loaded and that the process has not been cancelled/cache released while
-            // waiting for the signal data.
-            if (newSignals?.signals.length && (!process || process.continue) && this._cache) {
-                if (this.discontinuous) {
-                    // Convert start and end time to exclude interruptions.
-                    newSignals.start = this._recordingTimeToCacheTime(newSignals.start)
-                    newSignals.end = this._recordingTimeToCacheTime(newSignals.end)
-                }
-                await this._cache.insertSignals(newSignals)
-                const updated = await this.getSignalUpdatedRange()
-                if (
-                    updated.start === updated.end ||
-                    updated.start === NUMERIC_ERROR_VALUE ||
-                    updated.end === NUMERIC_ERROR_VALUE
-                ) {
-                    Log.error(`Inserting new signals to cache failed.`, SCOPE)
-                    return NUMERIC_ERROR_VALUE
-                }
-                this._addLoadedPart(newSignals.start, newSignals.end)
-                // Report signal cache progress and send new event and interruption information. The range is the loaded
-                // run around the view rather than the updated range, which spans any gap between parts written out of
-                // order. It converts to recording time: `signalCacheStatus` consumers (the navigator's cache display,
-                // view-coverage checks) compare against recording-time view positions.
-                const [progressStart, progressEnd] = this._cacheRangeToRecordingRange(
-                    ...this._reportedLoadedRun(newSignals.start)
-                )
-                if (this._updateCallback) {
-                    this._updateCallback({
-                        action: 'cache-signals',
-                        events: this.getEvents([startTime, endTime]),
-                        exploredEnd: this._exploredRecordingEnd(),
-                        // Interruption information can change as the file is loaded, they must always be reset.
-                        interruptions: this.getInterruptions(undefined, true),
-                        range: [progressStart, progressEnd],
-                        success: true,
-                    })
-                }
-                for (const [runStart, runEnd] of this._loadedParts) {
-                    this._notifyDataWaiters(...this._cacheRangeToRecordingRange(runStart, runEnd))
-                }
-                // A forward read continues where this chunk ended, which `nextRecord` already holds. The updated range
-                // cannot say where to go instead: it spans every part written so far, so after a part written ahead of
-                // this one (the view part a deep link loads before the fill reaches it) it also spans the gap between
-                // the two, and continuing from its end leaves that gap unloaded for good while the cache status
-                // reports it as loaded. The cost is reading the part written ahead once more when the fill reaches it.
-                const forward = !process || process.direction === GenericSignalReader.READ_DIRECTION_FORWARD
-                if (
-                    // Either first load or loaded preceding part previously, now load the following part.
-                    !forward && process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING
-                    && process.start >= start
-                ) {
-                    nextRecord = this._timeToDataUnitEnd(updated.end)
-                } else if (
-                    !forward && (
-                        process.direction === GenericSignalReader.READ_DIRECTION_BACKWARD ||
-                        // We loaded a following part previously, so load a preceding part next.
-                        (process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING && process.start < start)
-                    )
-                ) {
-                    if (start === 0) {
-                        // Start of recording was loaded.
-                        return 0
+            this._opQueue.enqueue({
+                kind: 'read',
+                stream,
+                settleSuperseded: () => settle('superseded'),
+                run: async (signal) => {
+                    if (signal.aborted) {
+                        settle('superseded')
+                        return
                     }
-                    nextRecord = Math.max(
-                        this._timeToDataUnitIndex(updated.start) - dataChunkRecords,
-                        0 // Don't try to load negative index records.
-                    )
-                }
-                if (process) {
-                    // Update process.
-                    if (!combineSignalParts(process, newSignals)) {
-                        Log.error(
-                            `Failed to combine signal parts ${process.start} - ${process.end} and ` +
-                            `${newSignals.start} - ${newSignals.end}.`,
-                        SCOPE)
-                        return NUMERIC_ERROR_VALUE
+                    try {
+                        settle(await this.getSignals(range, config))
+                    } catch (e: unknown) {
+                        Log.error(`Coordinated read failed: ${(e as Error).message}.`, SCOPE, e as Error)
+                        settle(null)
                     }
-                }
-                // A data unit can overflow the available cache size, so check we haven't reached cache end. A forward
-                // read asks whether this chunk reached it, for the reason above.
-                const cacheEnd = await this._cache.outputRangeEnd
-                if (cacheEnd && (forward ? newSignals.end >= cacheEnd : updated.end === cacheEnd)) {
-                    nextRecord = -1
-                }
-            }
-            // The process stays registered: this method reads ONE chunk of it, and its owner (the
-            // fill loop in `cacheSignals`) keeps calling back until the target is covered.
-            // Removal belongs to whoever pushed the process.
-            return nextRecord
-        } catch (e: unknown) {
-            Log.error(`Failed to get signals: ${(e as Error).message}.`, SCOPE, e as Error)
-            return NUMERIC_ERROR_VALUE
-        }
-    }
-    /**
-     * Read a single part from the cached file.
-     * @param startFrom - Starting point of the loading process in seconds of file duration.
-     * @param dataLength - Length of the requested data in seconds.
-     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch (a local file slice is synchronous and unaffected).
-     * @returns Promise containing the signal file part or null.
-     */
-    async _readPartFromFile (startFrom: number, dataLength: number, signal?: AbortSignal): Promise<SignalFilePart | null> {
-        if (!this._file?.data && !this._url.length) {
-            Log.error(`Could not load file part, there is no source file or URL to load from.`, SCOPE)
-            return null
-        }
-        if (!this._dataUnitSize) {
-            Log.error(`Could not load file part, data unit size has not been set.`, SCOPE)
-            return null
-        }
-        // Save starting time for debugging.
-        this._startTime = Date.now()
-        const unitStart = Math.max(
-            0,
-            Math.floor(this._timeToDataUnitIndex(startFrom))
-        )
-        const unitEnd = Math.min(
-            this._timeToDataUnitEnd(startFrom + dataLength),
-            this._dataUnitCount
-        )
-        const dataStart = this._dataOffset + unitStart*this._dataUnitSize
-        // A recording that does not end on its data-unit grid has a final unit shorter than the others, and the bytes
-        // past its end belong to whatever the format stores after the samples.
-        const dataEnd = Math.min(
-            this._dataOffset + unitEnd*this._dataUnitSize,
-            this._totalDataLength
-                ? this._dataOffset + Math.round(this._totalDataLength/this._dataUnitDuration*this._dataUnitSize)
-                : Infinity
-        )
-        const partDataLength = (dataEnd - dataStart)/this._dataUnitSize*this._dataUnitDuration
-        const getBlob = this._file?.data ? async () => {
-            // Slice the data directly from the file.
-            return this._file?.data.slice(dataStart, dataEnd) as Blob
-        } : async () => {
-            // Fetch the data from the file URL through the resilient layer: it retries transient
-            // failures, refuses through the origin's open circuit (so a dropped session does not
-            // storm the server), and throws a typed error rather than decoding an error body.
-            const headers = new Headers()
-            headers.set('Range', `bytes=${dataStart}-${dataEnd - 1}`)
-            headers.set('Accept-Encoding', 'identity')
-            if (this._authHeader) {
-                headers.set('Authorization', this._authHeader)
-            }
-            const response = await resilientFetch(this._url, { headers }, {
-                registry: networkBreakers,
-                signal,
-                // The op-queue already owns cancellation (its abort signal + LOAD_BLOCK_TIMEOUT) and
-                // re-requests superseded blocks, so run in breaker-only mode: no internal deadline
-                // (a slow block over a throttled link must not be killed) and no internal retry.
-                retries: 0,
-                timeoutMs: Infinity,
+                },
             })
-            const blob = await response.blob()
-            if (blob instanceof File || (blob as File).lastModified) {
-                // If the response is a File, it has been downloaded in full (this can happen in e.g. Firefox).
-                return (blob as File).slice(dataStart, dataEnd)
-            }
-            return blob
-        }
-        const startTime = this._dataUnitIndexToTime(unitStart)
-        // Less the part of the final unit the recording does not have.
-        const partLength = this._dataUnitIndexToTime(unitEnd - unitStart)
-                           - ((unitEnd - unitStart)*this._dataUnitDuration - partDataLength)
-        let blob: Blob
-        try {
-            blob = await getBlob()
-        } catch {
-            if (signal?.aborted) {
-                // Superseded / cancelled by the op-queue — propagate as an abort exactly as the
-                // pre-resilientFetch fetch path did, so the caller treats it as a cancellation, not
-                // a load failure (which would log a spurious error and fail the cache commission).
-                throw new DOMException('Signal read aborted.', 'AbortError')
-            }
-            // A genuine terminal failure (auth, or an open circuit after a 401) — no data to cache.
-            return null
-        }
-        const signalFilePart = this._blobToFile(
-            blob,
-            `SignalFilePart[${startTime},${startTime + partLength}]`
-        )
-        // Cache only the visible part.
-        return {
-            data: signalFilePart,
-            dataLength: partDataLength,
-            length: partLength,
-            start: startTime,
-        } as SignalFilePart
+        })
     }
+
+    /**
+     * Mark a block as no longer present in the cache window. The SAB-side eviction is performed
+     * by {@link BiosignalMutex.setSignalRange} inside {@link _slideToBlock}; this method just
+     * clears the block-table entry so `_loadBlock` knows the data needs to be fetched again
+     * if the window slides back over it.
+     */
+    protected _evictBlock (idx: number): void {
+        if (idx >= 0 && idx < this._dataBlocks.length) {
+            this._dataBlocks[idx].loaded = false
+        }
+    }
+
     /**
      * Apply the corrections that every signal part must carry, whichever reader decoded it.
      *
@@ -520,182 +584,327 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     }
 
     /**
-     * Negate the samples of every signal that the recording header marks as stored with an
-     * inverted phase.
-     *
-     * Correcting the freshly decoded samples is what keeps the rest of the application ignorant of
-     * the inversion: they are corrected before they enter the cache, so raw display, montage
-     * derivations, trends and measurements all read the corrected signal. `signals` is indexed in
-     * step with the header's signals, which holds at the one place this is called from.
+     * Wrap up after file loading has finished.
      */
-    protected _applyPolarityCorrection (signals: SignalCachePart['signals']) {
-        if (!this._header) {
+    protected _finishLoading () {
+        // Log message
+        const loadTime = ((Date.now() - this._startTime)/1000).toFixed(2)
+        Log.debug(`File loading complete, ${this._filePos} bytes loaded in ${loadTime} seconds.`, SCOPE)
+        this._chunkLoadSize = 0
+        this._file = null
+        this._filePos = 0
+    }
+
+    /**
+     * Whether the cache holds `range` (recording time) whole; a range running past the end of the
+     * recording counts as held when the cache reaches the end.
+     * @param range - The range to test.
+     */
+    protected async _isRangeCached (range: number[]) {
+        const [start, end] = await this._cachedRecordingRange()
+        if (start === NUMERIC_ERROR_VALUE || end === NUMERIC_ERROR_VALUE || end <= start) {
+            return false
+        }
+        return range[0] >= start && (range[1] <= end || end >= this._totalRecordingLength)
+    }
+
+    /**
+     * Whether the full-load path has loaded `range` (recording time) whole; a range running past the end of the data
+     * counts as loaded when a loaded run reaches the end.
+     * @param range - The range to test.
+     */
+    protected _isRangeLoaded (range: number[]) {
+        // The conversion refuses a time outside the recording, which a view can extend past at either edge.
+        const clamp = (time: number) => Math.max(0, Math.min(time, this._totalRecordingLength))
+        const start = this._recordingTimeToCacheTime(clamp(range[0]))
+        const end = this._recordingTimeToCacheTime(clamp(range[1]))
+        if (start === NUMERIC_ERROR_VALUE || end === NUMERIC_ERROR_VALUE) {
+            return false
+        }
+        const tolerance = 1e-6
+        return this._loadedParts.some(([runStart, runEnd]) =>
+            runStart <= start + tolerance && (runEnd >= end - tolerance || runEnd >= this._totalDataLength - tolerance)
+        )
+    }
+
+    /**
+     * Load one data block's worth of raw signal into the cache, a part of `dataBlockChunkDuration`
+     * at a time through {@link _loadBlockPart}: each part is fetched via the existing
+     * {@link _readSignalPart} path (HTTP `Range:` or `File.slice()` plus decoder + interruption
+     * handling), inserted into the cache via {@link insertSignals} and announced before the next is
+     * read. The mutex side handles cache-relative addressing — each insert is keyed by the part's
+     * absolute data-time start, and the mutex writes to the correct offset inside its current
+     * `RANGE_START`/`RANGE_END` window.
+     *
+     * Sets `_dataBlocks[idx].data` to a sentinel non-null value on success so callers can tell
+     * "this block has been loaded since the last slide" from `data === null`. The actual sample
+     * bytes live in the SAB-backed mutex, not in this field — keeping a parallel copy would
+     * defeat the rolling cache's memory savings.
+     *
+     * An abort via `signal` (supersession or load timeout) returns false without logging an
+     * error and leaves `loaded` false, so the block is simply fetched again the next time the
+     * window needs it.
+     */
+    protected async _loadBlock (idx: number, signal?: AbortSignal): Promise<boolean> {
+        if (idx < 0 || idx >= this._dataBlocks.length) {
+            Log.warn(`Block index ${idx} is out of range [0, ${this._dataBlocks.length}).`, SCOPE)
+            return false
+        }
+        const block = this._dataBlocks[idx]
+        if (block.loaded) {
+            // Already loaded for the current window.
+            return true
+        }
+        if (!this._cache) {
+            Log.error(`Cannot load block ${idx}, cache has not been initialized.`, SCOPE)
+            return false
+        }
+        try {
+            // The block is read in parts of `dataBlockChunkDuration`, each inserted and announced as
+            // it lands, so a viewer waiting on the view's range can draw it as soon as the part
+            // holding it is in. Read whole, an hour-long block of a dense recording keeps the plot
+            // empty for the entire read, though the view needs minutes of it at most.
+            const unitsPerPart = Math.max(
+                1,
+                Math.floor((this.SETTINGS.app.dataBlockChunkDuration || 0)/this._dataUnitDuration)
+            )
+            const partSeconds = this.SETTINGS.app.dataBlockChunkDuration > 0
+                                ? unitsPerPart*this._dataUnitDuration
+                                : block.endTime - block.startTime
+            const yieldMs = this.SETTINGS.app.signalLoadingYieldMs ?? 50
+            for (let partStart = block.startTime; partStart < block.endTime; partStart += partSeconds) {
+                if (signal?.aborted) {
+                    Log.debug(`Block ${idx} load was aborted.`, SCOPE)
+                    return false
+                }
+                const partEnd = Math.min(partStart + partSeconds, block.endTime)
+                if (!await this._loadBlockPart(idx, partStart, partEnd, signal)) {
+                    return false
+                }
+                if (partEnd < block.endTime && yieldMs > 0) {
+                    // The same breathing room the full-cache fill gives the consumer between chunks.
+                    await sleep(yieldMs)
+                }
+            }
+            // Mark as loaded. The actual samples live in the SAB-backed mutex; the `loaded`
+            // flag just tracks "this block has data in the current window" to avoid redundant
+            // re-loads on subsequent `_slideToBlock` calls that don't change the window. A block
+            // whose load stopped part-way stays unloaded and is read again in full.
+            block.loaded = true
+            return true
+        } catch (e: unknown) {
+            if (signal?.aborted) {
+                Log.debug(`Block ${idx} load was aborted.`, SCOPE)
+                return false
+            }
+            Log.error(`Failed to load block ${idx}: ${(e as Error).message}.`, SCOPE, e as Error)
+            return false
+        }
+    }
+
+    /**
+     * Read the part of block `idx` between `startTime` and `endTime` (data time), insert it into the
+     * cache and announce it with a `cache-signals` update. Returns false when the read yields
+     * nothing; a throw, including an abort, reaches {@link _loadBlock}.
+     * @param idx - Index of the block the part belongs to, for messages.
+     * @param startTime - Start of the part in data time (gap-exclusive seconds).
+     * @param endTime - End of the part in data time.
+     * @param signal - Abort signal of the block load.
+     */
+    protected async _loadBlockPart (idx: number, startTime: number, endTime: number, signal?: AbortSignal) {
+        // Part bounds are data-time (gap-exclusive) but `_readSignalPart` takes recording
+        // time — it subtracts prior interruption time itself, and the mutex insert converts
+        // the result back to cache time. Passing data-time bounds directly would subtract
+        // the gaps twice, fetching file positions earlier than this part for every part
+        // past the first interruption. The conversion uses the known gap table, which is
+        // exact for blocks within (or adjacent to) the explored span — the only blocks a
+        // clamped slide can target.
+        const readStart = this._cacheTimeToRecordingTime(startTime)
+        const readEnd = endTime >= this._totalDataLength
+                        ? this._totalRecordingLength
+                        : this._cacheTimeToRecordingTime(endTime)
+        if (readStart === NUMERIC_ERROR_VALUE || readEnd === NUMERIC_ERROR_VALUE) {
+            Log.error(`Cannot load block ${idx}, block bounds failed recording-time conversion.`, SCOPE)
+            return false
+        }
+        const newSignals = await this._readSignalPart(readStart, readEnd, true, false, signal)
+        if (!newSignals || !newSignals.signals.length) {
+            Log.warn(`Block ${idx} read returned no signals.`, SCOPE)
+            return false
+        }
+        this._finaliseSignalPart(newSignals)
+        if (this.discontinuous) {
+            newSignals.start = this._recordingTimeToCacheTime(newSignals.start)
+            newSignals.end = this._recordingTimeToCacheTime(newSignals.end)
+        }
+        if (!this._cache) {
+            // Released while the part was being read; there is nowhere to put it.
+            return false
+        }
+        await this._cache.insertSignals(newSignals)
+        // Notify the main thread that new data has been loaded. The viewer watches
+        // `signalCacheStatus` property changes that are driven by these `cache-signals`
+        // updates to decide when to render; without this dispatch the renderer would never
+        // know the rolling cache has fresh samples and would show blank channels even though
+        // the SAB-backed mutex holds the data.
+        //
+        // `getSignalUpdatedRange()` returns positions *within the cache buffer* (in seconds);
+        // when the rolling cache has slid past time 0, the absolute recording-time range is
+        // offset by `cacheRange.start`. For the full-cache path `cacheRange.start === 0` so
+        // adding it is harmless.
+        const [progressStart, progressEnd] = await this._cachedRecordingRange()
+        if (this._updateCallback) {
+            this._updateCallback({
+                action: 'cache-signals',
+                events: this.getEvents([readStart, readEnd]),
+                exploredEnd: this._exploredRecordingEnd(),
+                interruptions: this.getInterruptions(undefined, true),
+                range: [progressStart, progressEnd],
+                success: true,
+            })
+        }
+        this._notifyDataWaiters(progressStart, progressEnd)
+        for (const listener of [...this._pendingSlide?.listeners ?? []]) {
+            listener()
+        }
+        return true
+    }
+
+    /**
+     * Load the next part from the cached file.
+     */
+    protected _loadNextPart () {
+        if (!this._file) {
             return
         }
-        for (let i=0; i<signals.length; i++) {
-            if (!this._header.signals[i]?.invertPolarity) {
-                continue
-            }
-            const data = signals[i].data
-            for (let j=0; j<data.length; j++) {
-                data[j] = -data[j]
-            }
-        }
-    }
-    /**
-     * Read part of raw recording signals. This method should only be used for data formats that support data units.
-     * @param start - Start time as seconds.
-     * @param end - End time as seconds.
-     * @param unknownData - Is the signal data unknown, or especially, can it contain unknown interruptions. If true, final end time is corrected to contain new interruptions (default true).
-     * @param raw - Return raw In16 signals instead of physical signals (default false).
-     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch of the underlying file part.
-     * @returns Promise with signals and corrected start and end times.
-     */
-    async _readSignalPart (start: number, end: number, unknownData = true, raw = false, signal?: AbortSignal)
-        : Promise<SignalCachePart & Omit<SignalDecodeResult, "signals"> | null>
-    {
-        // Check that all required parameters are set.
+        const partEnd = this._file.length > this._filePos + this._chunkLoadSize
+                        ? this._filePos + this._chunkLoadSize
+                        : this._file.length
         if (
-            !this._decoder ||
-            !this._dataUnitDuration || !this._dataUnitSize || !this._dataUnitSize || !this._totalRecordingLength
+            this._file.start > this._filePos ||
+            (this._file.length - this._file.start + this._filePos) < partEnd
         ) {
-            Log.error(`Cannot read file part, study has not been set up yet.`, SCOPE)
-            return null
+            Log.error(`Requested file part has not been cached.`, SCOPE)
         }
-        if (!this._header) {
-            Log.error(`Cannot read file part, study header has not been set.`, SCOPE)
-            return null
-        }
-        if (this._mutex && !this._isMutexReady) {
-            Log.error(`Cannot read file part before signal cache has been initiated.`, SCOPE)
-            return null
-        }
-        if (start < 0 || start >= this._totalRecordingLength) {
-            Log.error(`Requested signal range ${start} - ${end} was out of recording bounds.`, SCOPE)
-            return null
-        }
-        if (start >= end) {
-            Log.error(`Requested signal range ${start} - ${end} was empty or invalid.`, SCOPE)
-            return null
-        }
-        if (end > this._totalRecordingLength) {
-            end = this._totalRecordingLength
-        }
-        const priorGaps = start > 0 ? this._getInterruptionTimeBetween(0, start) : 0
-        const innerGaps = this._getInterruptionTimeBetween(start, end)
-        const fileStart = start - priorGaps
-        const fileEnd = end - priorGaps - innerGaps
-        // readPartFromFile performs its own interruption detection.
-        const filePart = await this._readPartFromFile(start, end - start, signal)
-        if (!filePart) {
-            Log.error(`File loader couldn't load signal part between ${fileStart}-${fileEnd}.`, SCOPE)
-            return { signals: [], start: start, end: end }
-        }
-        // Resolve the fetched unit range now, with the same interruption table the fetch used —
-        // the decode below can add new interruptions, after which the same conversion would
-        // yield different indices than the ones actually read. Mirrors `_readPartFromFile`.
-        const exploredUnitStart = Math.max(0, Math.floor(this._timeToDataUnitIndex(start)))
-        const exploredUnitEnd = Math.min(
-            this._timeToDataUnitEnd(end),
-            this._dataUnitCount
-        )
-        const recordsPerSecond = 1/this._dataUnitDuration
-        // This block is meant to catch possible errors in the decoder and signal interpolation.
-        try {
-            // Slice a part of the file to process.
-            const startPos = Math.round((start - filePart.start)*this._dataUnitSize*recordsPerSecond)
-            const endPos = startPos + Math.round((filePart.dataLength)*this._dataUnitSize*recordsPerSecond)
-            if (startPos < 0) {
-                Log.error(`File starting position is smaller than zero (${startPos})!`, SCOPE)
-                throw new Error()
+        this._filePos = partEnd
+    }
+
+    /**
+     * Compute one derivation's samples from already-decoded source signals.
+     *
+     * Dispatches on `slot.operation`:
+     * - `'linear'`: weighted sum of `active` minus the weighted mean of `reference`, sample by sample.
+     *   Matches the inline weighted-combination math that `MontageProcessor` already runs for
+     *   `MontageChannel.active` / `.reference` — declaring the same combination at setup level
+     *   buys cascade-reach and trend-reach for free.
+     * - `'magnitude'`: pointwise `sqrt(Σᵢ (activeᵢ × weightᵢ)²)`. `reference` is unused.
+     *
+     * All inputs must share the slot's sampling rate (which is itself inferred from the first
+     * active input's rate, or supplied explicitly on the derivation). The output buffer matches
+     * the length of `sourceSignals[input].data` for whichever input is referenced — caller is
+     * responsible for that being consistent across the active set.
+     */
+    protected _materialiseDerivation (
+        slot: BiosignalCacheDerivationSlot,
+        sourceSignals: SignalCachePart["signals"],
+    ): Float32Array {
+        const toEntries = (active: number | DerivedChannelProperties): Array<[number, number]> => {
+            // Normalise to a list of `[index, weight]` tuples, defaulting weight to 1.
+            if (typeof active === 'number') {
+                return [[active, 1]]
             }
-            if (startPos >= endPos) {
-                Log.error(`File starting position is greater than ending position (${startPos} > ${endPos})!`, SCOPE)
-                throw new Error()
-            }
-            if (endPos > filePart.data.size) {
-                Log.warn(
-                    `File ending position is greater than the file size (${endPos} > ${filePart.data.size})!`,
-                SCOPE)
-                filePart.dataLength = (filePart.data.size - startPos)/(this._dataUnitSize*recordsPerSecond)
-            }
-            const chunk = filePart.data.slice(startPos, Math.min(endPos, filePart.data.size))
-            const chunkBuffer = await chunk.arrayBuffer()
-            // Byte offset is always 0, as we slice the data to start from the correct position.
-            // Add up all interruptions until this point.
-            const sigData = this._decoder.decodeData(
-                                this._fileTypeHeader,
-                                chunkBuffer,
-                                0,
-                                (start - priorGaps)*recordsPerSecond,
-                                filePart.dataLength/this._dataUnitDuration,
-                                priorGaps,
-                                raw
-                            )
-            if (!sigData?.signals) {
-                return {
-                    signals: [],
-                    start: start,
-                    end: end,
-                }
-            }
-            // Cache possible new events.
-            if (sigData.events?.length) {
-                this.addNewEvents(...sigData.events)
-            }
-            if (sigData.interruptions?.size) {
-                this.addNewInterruptions(sigData.interruptions)
-                if (unknownData) {
-                    // Include new interruptions to end time.
-                    let total = 0
-                    for (const intr of sigData.interruptions.values()) {
-                        total += intr
-                    }
-                    end += total - innerGaps // Total minus already known interruptions.
-                }
-            }
-            // The decoded units' timing TALs are now known; advance the exploration frontier
-            // (no-op unless the range is contiguous with the already-explored span).
-            this._extendExploredUnits(exploredUnitStart, exploredUnitEnd)
-            // Construct a cache object to return the signal data in.
-            const cacheSignals = [] as SignalCachePart["signals"]
-            for (let i=0; i<sigData.signals.length; i++) {
-                const sigSr = this._header.signals[i].samplingRate
-                const isAnnotation = this._header.signals[i].modality === 'annotation'
-                                     ? true : false
-                cacheSignals.push({
-                    data: isAnnotation ? new Float32Array() : new Float32Array(sigData.signals[i]),
-                    samplingRate: isAnnotation ? 0 : sigSr,
-                })
-            }
-            // Setup-declared derivations are appended here, and again in every format that
-            // overrides this method, but the values that survive are the ones
-            // `_finaliseSignalPart` recomputes once the polarity correction has been applied.
-            // Each derivation contributes one extra cache slot after the source ones — the indices
-            // line up with the slots `setupMutex` / `setupCache` allocated. Computed against raw
-            // (unfiltered) samples so display filters apply downstream in the montage processor.
-            for (const slot of this._derivationSlots) {
-                cacheSignals.push({
-                    data: this._materialiseDerivation(slot, cacheSignals),
-                    samplingRate: slot.samplingRate,
-                })
-            }
-            return {
-                signals: cacheSignals,
-                start: start,
-                end: end,
-                events: sigData.events,
-                interruptions: sigData.interruptions,
-            }
-        } catch (e: unknown) {
-            Log.error(
-                `Failed to load signal part between ${start} and ${end}: ${(e as Error).message}`,
-                SCOPE,
-                e as Error
+            return active.map(entry =>
+                Array.isArray(entry)
+                    ? [entry[0], (entry[1] as number | undefined) ?? 1]
+                    : [entry, 1]
             )
-            return null
+        }
+        const actives = toEntries(slot.active)
+        if (!actives.length) {
+            return new Float32Array(0)
+        }
+        const firstSrc = sourceSignals[actives[0][0]]?.data
+        if (!firstSrc) {
+            return new Float32Array(0)
+        }
+        const length = firstSrc.length
+        const out = new Float32Array(length)
+        if (slot.operation === 'magnitude') {
+            for (let i = 0; i < length; i++) {
+                let sumSq = 0
+                for (const [idx, weight] of actives) {
+                    const v = (sourceSignals[idx]?.data[i] ?? 0)*weight
+                    sumSq += v*v
+                }
+                out[i] = Math.sqrt(sumSq)
+            }
+            return out
+        }
+        // Default: linear (active − reference), matching the inline derivation in MontageProcessor.
+        const refs = toEntries(slot.reference)
+        // The reference is the weighted mean of its signals.
+        const refWeightSum = refs.reduce((sum, [, weight]) => sum + weight, 0)
+        for (let i = 0; i < length; i++) {
+            let act = 0
+            for (const [idx, weight] of actives) {
+                act += (sourceSignals[idx]?.data[i] ?? 0)*weight
+            }
+            if (actives.length > 1) {
+                act /= actives.length
+            }
+            let ref = 0
+            for (const [idx, weight] of refs) {
+                ref += (sourceSignals[idx]?.data[i] ?? 0)*weight
+            }
+            if (refWeightSum) {
+                ref /= refWeightSum
+            }
+            out[i] = act - ref
+        }
+        return out
+    }
+
+    /**
+     * Resolve every waiting read whose requested range the caching loop has now covered, and drop
+     * it from the list. Each waiter also removes its own entry once it resumes, so an entry settled
+     * here is merely gone sooner; removing it immediately keeps a long-lived loop from re-resolving
+     * an already-settled promise on every progress report.
+     * @param progressStart - Start of the newly covered range, in cache time.
+     * @param progressEnd - End of the newly covered range, in cache time.
+     */
+    protected _notifyDataWaiters (progressStart: number, progressEnd: number) {
+        if (!this._awaitData.length) {
+            return
+        }
+        for (let i=this._awaitData.length-1; i>=0; i--) {
+            const waiter = this._awaitData[i]
+            if (waiter.range[0] >= progressStart && waiter.range[1] <= progressEnd) {
+                Log.debug(`Awaited data loaded, resolving.`, SCOPE)
+                this._awaitData.splice(i, 1)
+                clearTimeout(waiter.timeout as number)
+                waiter.resolve()
+            }
         }
     }
+
+    /**
+     * The loaded run to report as the cache range, in cache time: the run holding the view position, or the run at
+     * `latest` when the view lies in none. A view in a gap is shown the run the fill is extending, which moves with
+     * every part it reads, and a view inside a run is not shown a part loaded elsewhere, which changes nothing it
+     * draws.
+     * @param latest - Cache-time position inside the part written last.
+     */
+    protected _reportedLoadedRun (latest: number): [number, number] {
+        const runAt = (time: number) => this._loadedParts.find(([runStart, runEnd]) =>
+            runStart <= time && (time < runEnd || runEnd >= this._totalDataLength)
+        )
+        const anchor = this._recordingTimeToCacheTime(
+            Math.max(0, Math.min(this._viewAnchor, this._totalRecordingLength))
+        )
+        const run = (anchor !== NUMERIC_ERROR_VALUE && runAt(anchor)) || runAt(latest)
+        return run ? [run[0], run[1]] : [latest, latest]
+    }
+
     /**
      * Attach the local source `file` that reads are served from. Every subsequent part read slices
      * the file directly instead of issuing a ranged request against {@link _url}, which is the only
@@ -713,6 +922,136 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             start: 0,
         }
     }
+
+    /**
+     * Slide the rolling-window cache so that the blocks around `centerIdx` are the ones held in
+     * the mutex. The slide runs on the operation queue as an invalidate op plus one load op per
+     * missing block, so it is serialised against every coordinated read and any pending
+     * view-stream ops for an older target are superseded first (newest target wins). Existing
+     * in-window data is preserved via {@link BiosignalMutex.setSignalRange}.
+     *
+     * Resolves true when the window is established (or a newer slide superseded this one —
+     * the newer op carries the work), false when a block load failed. Given a `position`, it
+     * resolves true as soon as the data unit at that position is in the new window instead: a
+     * block is read in parts, and a caller positioning the cache for a view should not wait for
+     * the hours of window around it. A read that then finds the view only partly cached comes
+     * back short, and the next cache update draws the rest.
+     * @param centerIdx - Index of the block to center the window on.
+     * @param position - Recording-time position the caller needs, usually the view start.
+     */
+    protected async _slideToBlock (centerIdx: number, position?: number): Promise<boolean> {
+        if (!this._useRolling || !this._mutex || !this._dataBlocks.length) {
+            return false
+        }
+        const win = this._windowForCenter(centerIdx)
+        if (!win) {
+            return false
+        }
+        const pending = this._pendingSlide
+        if (!pending || pending.firstIdx !== win.firstIdx || pending.secondIdx !== win.secondIdx) {
+            // Logged only for a slide that starts; a request joining one in progress queues nothing.
+            const blocksToLoadCount = this._dataBlocks
+                .slice(win.firstIdx, win.secondIdx + 1)
+                .filter(b => !b.loaded).length
+            Log.info(
+                `_slideToBlock(center=${centerIdx}): window=[${win.firstIdx},${win.secondIdx}] ` +
+                `range=[${win.rangeStart},${win.rangeEnd}]s blocksToLoad=${blocksToLoadCount}`,
+                SCOPE
+            )
+        }
+        const slide = this._startSlide(win)
+        if (position !== undefined) {
+            const range = [position, Math.min(position + this._dataUnitDuration, this._totalRecordingLength)]
+            await this._awaitSlideCoverage(slide, range)
+            if (slide.invalidated && await this._isRangeCached(range)) {
+                return true
+            }
+        }
+        return await slide.done
+    }
+
+    /**
+     * Queue the ops that put window `win` in place — an invalidate, one load per missing block and
+     * a completion marker — or join the slide already queued for the same window. A slide to any
+     * other window supersedes the pending view-stream ops first (newest target wins).
+     *
+     * Joining is what keeps a block load from restarting: the load reports each part it reads, and
+     * every report brings the viewer back to ask for the window being loaded.
+     * @param win - The window to put in place, as {@link _windowForCenter} gives it.
+     */
+    protected _startSlide (win: { firstIdx: number, secondIdx: number, rangeStart: number, rangeEnd: number }) {
+        const pending = this._pendingSlide
+        if (pending && pending.firstIdx === win.firstIdx && pending.secondIdx === win.secondIdx) {
+            return pending
+        }
+        this._opQueue.supersedeStream('view')
+        let settle!: (value: boolean) => void
+        const done = new Promise<boolean>((resolve) => {
+            let settled = false
+            settle = (value: boolean) => {
+                if (!settled) {
+                    settled = true
+                    resolve(value)
+                }
+            }
+        })
+        const failures: number[] = []
+        const slide = {
+            firstIdx: win.firstIdx,
+            secondIdx: win.secondIdx,
+            done,
+            failures,
+            invalidated: false,
+            listeners: new Set<() => void>(),
+            settled: false,
+            superseded: false,
+        }
+        const notify = () => {
+            for (const listener of [...slide.listeners]) {
+                listener()
+            }
+        }
+        // A superseding slide means a newer target took over; that is not a failure of the
+        // window (the newer op establishes it), so callers get success.
+        const settleSuperseded = () => {
+            slide.superseded = true
+            settle(true)
+        }
+        const ops = this._buildSlideOps(win, 'view', settleSuperseded, failures)
+        // The first op is the invalidate. Once it has run, what the cache reports covered is this
+        // window's data, which is what lets a read wait on coverage rather than on the whole slide.
+        const invalidate = ops[0]
+        ops[0] = {
+            ...invalidate,
+            run: async (signal) => {
+                await invalidate.run(signal)
+                slide.invalidated = true
+                notify()
+            },
+        }
+        for (const op of ops) {
+            this._opQueue.enqueue(op)
+        }
+        // Completion marker: runs after the last load op and reports the outcome.
+        this._opQueue.enqueue({
+            kind: 'load',
+            stream: 'view',
+            settleSuperseded,
+            run: async () => {
+                settle(!failures.length)
+            },
+        })
+        this._pendingSlide = slide
+        void done.finally(() => {
+            slide.settled = true
+            if (this._pendingSlide === slide) {
+                this._pendingSlide = null
+            }
+            notify()
+        })
+        return slide
+    }
+
     /**
      * Stop current loading process, but don't reset cached file data.
      * @remarks
@@ -721,6 +1060,92 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     protected _stopLoading () {
         const loadTime = ((Date.now() - this._startTime)/1000).toFixed(2)
         Log.info(`File loading stopped after loading ${this._filePos} bytes in ${loadTime} seconds.`, SCOPE)
+    }
+
+    /**
+     * Locate the data block that contains the given recording-time position.
+     *
+     * `startFrom` arrives in recording time (the UI viewport's gap-inclusive time base), but the
+     * block boundaries are in data-time (gap-exclusive) — convert before the scan. On a
+     * discontinuous file the two bases diverge by the accumulated interruption time, and scanning
+     * with recording time selects a block ahead of the view by exactly that amount, loading the
+     * cache window ahead of what the user is looking at.
+     *
+     * For positions at or past the last block's `endTime` (e.g. the user navigates to the very
+     * end of the recording where the position can equal totalDataLength), defaults to the last
+     * block instead of falling through to 0 — sliding back to block 0 would be the opposite of
+     * what the user requested.
+     */
+    protected _viewBlockForPosition (startFrom: number): number {
+        // On a restricted recording (discontinuous without a complete interruption table) a
+        // position beyond the explored span cannot be trusted — the conversion below would
+        // silently ignore unseen gaps. Clamp the target to the frontier; loading blocks at the
+        // frontier is what pushes it forward.
+        const exploredLimit = this._exploredRecordingEnd()
+        if (exploredLimit >= 0 && startFrom > exploredLimit) {
+            startFrom = exploredLimit
+        }
+        const convertedStart = this._recordingTimeToCacheTime(
+            Math.min(startFrom, this._totalRecordingLength)
+        )
+        const dataTimeStart = convertedStart === NUMERIC_ERROR_VALUE ? startFrom : convertedStart
+        let viewBlock = this._dataBlocks.length - 1
+        if (dataTimeStart < this._dataBlocks[0].startTime) {
+            viewBlock = 0
+        } else {
+            for (let i = 0; i < this._dataBlocks.length; i++) {
+                if (this._dataBlocks[i].startTime <= dataTimeStart && this._dataBlocks[i].endTime > dataTimeStart) {
+                    viewBlock = i
+                    break
+                }
+            }
+        }
+        return viewBlock
+    }
+
+    /**
+     * Compute the rolling-window block span and data-time range for a window centred on
+     * `centerIdx`. Targets exactly `min(ROLLING_WINDOW_BLOCKS, _maxDataBlocks, totalBlocks)`
+     * blocks: at the leading/trailing edge of the recording, "centre" doesn't have a block to
+     * its left/right — the window extends the other direction so it keeps the same width, which
+     * keeps the mutex's RANGE_START / RANGE_END stable for the initial call and avoids the
+     * costly contain/contract paths in {@link BiosignalMutex.setSignalRange}.
+     *
+     * Returns null when the reader is not in rolling mode or has no block table.
+     */
+    protected _windowForCenter (centerIdx: number):
+        { firstIdx: number, secondIdx: number, rangeStart: number, rangeEnd: number } | null
+    {
+        if (!this._useRolling || !this._dataBlocks.length) {
+            return null
+        }
+        const lastIdx = this._dataBlocks.length - 1
+        const targetCount = Math.min(ROLLING_WINDOW_BLOCKS, this._maxDataBlocks, lastIdx + 1)
+        let firstIdx = Math.max(0, centerIdx - 1)
+        let secondIdx = Math.min(lastIdx, centerIdx + 1)
+        while (secondIdx - firstIdx + 1 < targetCount) {
+            if (firstIdx > 0) {
+                firstIdx -= 1
+            } else if (secondIdx < lastIdx) {
+                secondIdx += 1
+            } else {
+                // Recording is shorter than the target count of blocks; use what we have.
+                break
+            }
+        }
+        // Shrink (shouldn't happen with the expansion logic above, but stay defensive).
+        if (secondIdx - firstIdx + 1 > targetCount) {
+            if (centerIdx - firstIdx >= secondIdx - centerIdx) {
+                firstIdx = secondIdx - targetCount + 1
+            } else {
+                secondIdx = firstIdx + targetCount - 1
+            }
+        }
+        const rangeStart = this._dataBlocks[firstIdx].startTime
+        // Clamp the end at the recording duration — the last block may be shorter than a full
+        // `dataBlockDuration` and the mutex's allocated range starts at `cacheProps.start = 0`.
+        const rangeEnd = Math.min(this._dataBlocks[secondIdx].endTime, this._totalDataLength)
+        return { firstIdx, secondIdx, rangeStart, rangeEnd }
     }
 
     async cacheFile (file: File, startFrom: number = 0) {
@@ -897,55 +1322,6 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             return await this._slideToBlock(this._viewBlockForPosition(startFrom), startFrom)
         }
         return true
-    }
-
-    /**
-     * Level 1 of the three-level cache lifecycle, signal-reader flavour.
-     * Cancels in-flight caching processes (so async `_readAndCachePart` calls
-     * that are awaiting between yields don't resume and write into the
-     * about-to-be-rebound mutex), clears the process list, and hands off to
-     * the mutex to release its array views while preserving layout.
-     *
-     * The previous behaviour folded this work into `releaseCache` (Level 2)
-     * as a band-aid against the race; promoting it to its own Level keeps the
-     * cleanup synchronous and pre-release, and lets callers that intend to
-     * reuse the mutex shell (re-activation path) avoid the full Level 2
-     * teardown.
-     */
-    async releaseSignalArrays () {
-        // The rolling window's backing buffer is going away: supersede every queued and
-        // in-flight window op so nothing touches the released buffer afterwards, and mark all
-        // blocks not-resident so a later rebind reloads them instead of trusting flags from the
-        // previous tenancy.
-        this._opQueue.supersedeAll()
-        for (const block of this._dataBlocks) {
-            block.loaded = false
-        }
-        // Signal every running loop to exit at its next iteration.
-        for (const proc of this._cacheProcesses) {
-            proc.continue = false
-        }
-        // CRITICAL: drain any in-flight `_readAndCachePart` chunks before
-        // proceeding. `proc.continue = false` only stops the loop at its NEXT
-        // iteration check — the currently-running chunk will still complete and
-        // post its `cache-signals` progress message. If we cleared the process
-        // list and let the release ack reach the main thread before that final
-        // message did, the receiver-side `signalCacheStatus = [0, 0]` reset on
-        // reactivation would have to defend against a stale message arriving
-        // late (the Session 2026-05-18 band-aid). Awaiting the in-flight read
-        // here guarantees postMessage ordering: every progress message lands on
-        // the main thread *before* the release ack, so no defensive reset is
-        // needed downstream.
-        await Promise.all(this._cacheProcesses.map(p => p.inFlightRead ?? Promise.resolve()))
-        this._cacheProcesses.length = 0
-        this._loadedParts.length = 0
-        // The same guarantee for the rolling-window path, which runs through the op queue and has
-        // no cache process to await. `supersedeAll` fires the in-flight op's abort signal and
-        // returns immediately; the signal only reaches that op's fetch, so a load already past it
-        // and inside `insertSignals` carries on writing. Releasing the views underneath it lands
-        // that write on whatever occupies the region next.
-        await this._opQueue.whenIdle()
-        await super.releaseSignalArrays()
     }
 
     async destroy () {
@@ -1133,6 +1509,467 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     }
 
     /**
+     * Read the next signal part starting from the given record index and cache it.
+     * @param start - Data record to start from (inclusive).
+     * @param process - Optional cache process to continue with this part.
+     * @returns Index of the next data record to load or NUMERIC_ERROR_VALUE if an error occurred.
+     */
+    async _readAndCachePart (start: number, process?: SignalCacheProcess): Promise<number> {
+        // Check that cache and all required parameters are set.
+        if (
+            !this._dataUnitDuration || !this._dataUnitCount || !this._dataUnitSize || !this._totalRecordingLength ||
+            !this._cache
+        ) {
+            Log.warn(`Could not load and cache part, recording or cache was not set up.`, SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        if (start < 0 || start*this._dataUnitDuration >= this._totalRecordingLength) {
+            Log.warn(`Could not load and cache part, start position was out of range.`, SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        const dataChunkRecords = Math.max(
+            Math.floor(this.SETTINGS.app.dataChunkSize/this._dataUnitSize),
+            1 // Always load at least one record at a time.
+        )
+        const startRecord = start // this.timeToDataRecordIndex(start)
+        const finalRecord = process ? process.target.end/this._dataUnitDuration
+                                    : this._dataUnitCount
+        let nextRecord = Math.min(
+            startRecord + dataChunkRecords,
+            finalRecord
+        )
+        if (nextRecord === startRecord) {
+            Log.debug(`Loading complete at record index ${nextRecord}.`, SCOPE)
+            // End of the line.
+            return nextRecord
+        }
+        try {
+            const startTime = this._dataUnitIndexToTime(startRecord)
+            const endTime = this._dataUnitIndexToTime(nextRecord)
+            const newSignals = await this._readSignalPart(startTime, endTime)
+            if (newSignals) {
+                this._finaliseSignalPart(newSignals)
+            }
+            // Check that some signals were loaded and that the process has not been cancelled/cache released while
+            // waiting for the signal data.
+            if (newSignals?.signals.length && (!process || process.continue) && this._cache) {
+                if (this.discontinuous) {
+                    // Convert start and end time to exclude interruptions.
+                    newSignals.start = this._recordingTimeToCacheTime(newSignals.start)
+                    newSignals.end = this._recordingTimeToCacheTime(newSignals.end)
+                }
+                await this._cache.insertSignals(newSignals)
+                const updated = await this.getSignalUpdatedRange()
+                if (
+                    updated.start === updated.end ||
+                    updated.start === NUMERIC_ERROR_VALUE ||
+                    updated.end === NUMERIC_ERROR_VALUE
+                ) {
+                    Log.error(`Inserting new signals to cache failed.`, SCOPE)
+                    return NUMERIC_ERROR_VALUE
+                }
+                this._addLoadedPart(newSignals.start, newSignals.end)
+                // Report signal cache progress and send new event and interruption information. The range is the loaded
+                // run around the view rather than the updated range, which spans any gap between parts written out of
+                // order. It converts to recording time: `signalCacheStatus` consumers (the navigator's cache display,
+                // view-coverage checks) compare against recording-time view positions.
+                const [progressStart, progressEnd] = this._cacheRangeToRecordingRange(
+                    ...this._reportedLoadedRun(newSignals.start)
+                )
+                if (this._updateCallback) {
+                    this._updateCallback({
+                        action: 'cache-signals',
+                        events: this.getEvents([startTime, endTime]),
+                        exploredEnd: this._exploredRecordingEnd(),
+                        // Interruption information can change as the file is loaded, they must always be reset.
+                        interruptions: this.getInterruptions(undefined, true),
+                        range: [progressStart, progressEnd],
+                        success: true,
+                    })
+                }
+                for (const [runStart, runEnd] of this._loadedParts) {
+                    this._notifyDataWaiters(...this._cacheRangeToRecordingRange(runStart, runEnd))
+                }
+                // A forward read continues where this chunk ended, which `nextRecord` already holds. The updated range
+                // cannot say where to go instead: it spans every part written so far, so after a part written ahead of
+                // this one (the view part a deep link loads before the fill reaches it) it also spans the gap between
+                // the two, and continuing from its end leaves that gap unloaded for good while the cache status
+                // reports it as loaded. The cost is reading the part written ahead once more when the fill reaches it.
+                const forward = !process || process.direction === GenericSignalReader.READ_DIRECTION_FORWARD
+                if (
+                    // Either first load or loaded preceding part previously, now load the following part.
+                    !forward && process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING
+                    && process.start >= start
+                ) {
+                    nextRecord = this._timeToDataUnitEnd(updated.end)
+                } else if (
+                    !forward && (
+                        process.direction === GenericSignalReader.READ_DIRECTION_BACKWARD ||
+                        // We loaded a following part previously, so load a preceding part next.
+                        (process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING && process.start < start)
+                    )
+                ) {
+                    if (start === 0) {
+                        // Start of recording was loaded.
+                        return 0
+                    }
+                    nextRecord = Math.max(
+                        this._timeToDataUnitIndex(updated.start) - dataChunkRecords,
+                        0 // Don't try to load negative index records.
+                    )
+                }
+                if (process) {
+                    // Update process.
+                    if (!combineSignalParts(process, newSignals)) {
+                        Log.error(
+                            `Failed to combine signal parts ${process.start} - ${process.end} and ` +
+                            `${newSignals.start} - ${newSignals.end}.`,
+                        SCOPE)
+                        return NUMERIC_ERROR_VALUE
+                    }
+                }
+                // A data unit can overflow the available cache size, so check we haven't reached cache end. A forward
+                // read asks whether this chunk reached it, for the reason above.
+                const cacheEnd = await this._cache.outputRangeEnd
+                if (cacheEnd && (forward ? newSignals.end >= cacheEnd : updated.end === cacheEnd)) {
+                    nextRecord = -1
+                }
+            }
+            // The process stays registered: this method reads ONE chunk of it, and its owner (the
+            // fill loop in `cacheSignals`) keeps calling back until the target is covered.
+            // Removal belongs to whoever pushed the process.
+            return nextRecord
+        } catch (e: unknown) {
+            Log.error(`Failed to get signals: ${(e as Error).message}.`, SCOPE, e as Error)
+            return NUMERIC_ERROR_VALUE
+        }
+    }
+
+    async readFileFromUrl (url?: string) {
+        const headers = new Headers()
+        if (this._authHeader) {
+            headers.set('Authorization', this._authHeader)
+        }
+        try {
+            const response = await resilientFetch(url || this._url, { headers }, {
+                category: 'file',
+                registry: networkBreakers,
+            })
+            const blobFile = await response.blob()
+            this._file = {
+                data: new File([blobFile], "recording"),
+                dataLength: this._totalDataLength,
+                start: 0,
+                length: this._totalRecordingLength,
+            }
+            return true
+        } catch (reason) {
+            // resilientFetch threw a terminal NetworkError (or the blob read failed).
+            Log.error(`Error loading file from URL '${url || this._url}':`, SCOPE, reason as Error)
+            return false
+        }
+    }
+
+    /**
+     * Read a single part from the cached file.
+     * @param startFrom - Starting point of the loading process in seconds of file duration.
+     * @param dataLength - Length of the requested data in seconds.
+     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch (a local file slice is synchronous and unaffected).
+     * @returns Promise containing the signal file part or null.
+     */
+    async _readPartFromFile (startFrom: number, dataLength: number, signal?: AbortSignal): Promise<SignalFilePart | null> {
+        if (!this._file?.data && !this._url.length) {
+            Log.error(`Could not load file part, there is no source file or URL to load from.`, SCOPE)
+            return null
+        }
+        if (!this._dataUnitSize) {
+            Log.error(`Could not load file part, data unit size has not been set.`, SCOPE)
+            return null
+        }
+        // Save starting time for debugging.
+        this._startTime = Date.now()
+        const unitStart = Math.max(
+            0,
+            Math.floor(this._timeToDataUnitIndex(startFrom))
+        )
+        const unitEnd = Math.min(
+            this._timeToDataUnitEnd(startFrom + dataLength),
+            this._dataUnitCount
+        )
+        const dataStart = this._dataOffset + unitStart*this._dataUnitSize
+        // A recording that does not end on its data-unit grid has a final unit shorter than the others, and the bytes
+        // past its end belong to whatever the format stores after the samples.
+        const dataEnd = Math.min(
+            this._dataOffset + unitEnd*this._dataUnitSize,
+            this._totalDataLength
+                ? this._dataOffset + Math.round(this._totalDataLength/this._dataUnitDuration*this._dataUnitSize)
+                : Infinity
+        )
+        const partDataLength = (dataEnd - dataStart)/this._dataUnitSize*this._dataUnitDuration
+        const getBlob = this._file?.data ? async () => {
+            // Slice the data directly from the file.
+            return this._file?.data.slice(dataStart, dataEnd) as Blob
+        } : async () => {
+            // Fetch the data from the file URL through the resilient layer: it retries transient
+            // failures, refuses through the origin's open circuit (so a dropped session does not
+            // storm the server), and throws a typed error rather than decoding an error body.
+            const headers = new Headers()
+            headers.set('Range', `bytes=${dataStart}-${dataEnd - 1}`)
+            headers.set('Accept-Encoding', 'identity')
+            if (this._authHeader) {
+                headers.set('Authorization', this._authHeader)
+            }
+            const response = await resilientFetch(this._url, { headers }, {
+                registry: networkBreakers,
+                signal,
+                // The op-queue already owns cancellation (its abort signal + LOAD_BLOCK_TIMEOUT) and
+                // re-requests superseded blocks, so run in breaker-only mode: no internal deadline
+                // (a slow block over a throttled link must not be killed) and no internal retry.
+                retries: 0,
+                timeoutMs: Infinity,
+            })
+            const blob = await response.blob()
+            if (blob instanceof File || (blob as File).lastModified) {
+                // If the response is a File, it has been downloaded in full (this can happen in e.g. Firefox).
+                return (blob as File).slice(dataStart, dataEnd)
+            }
+            return blob
+        }
+        const startTime = this._dataUnitIndexToTime(unitStart)
+        // Less the part of the final unit the recording does not have.
+        const partLength = this._dataUnitIndexToTime(unitEnd - unitStart)
+                           - ((unitEnd - unitStart)*this._dataUnitDuration - partDataLength)
+        let blob: Blob
+        try {
+            blob = await getBlob()
+        } catch {
+            if (signal?.aborted) {
+                // Superseded / cancelled by the op-queue — propagate as an abort exactly as the
+                // pre-resilientFetch fetch path did, so the caller treats it as a cancellation, not
+                // a load failure (which would log a spurious error and fail the cache commission).
+                throw new DOMException('Signal read aborted.', 'AbortError')
+            }
+            // A genuine terminal failure (auth, or an open circuit after a 401) — no data to cache.
+            return null
+        }
+        const signalFilePart = this._blobToFile(
+            blob,
+            `SignalFilePart[${startTime},${startTime + partLength}]`
+        )
+        // Cache only the visible part.
+        return {
+            data: signalFilePart,
+            dataLength: partDataLength,
+            length: partLength,
+            start: startTime,
+        } as SignalFilePart
+    }
+
+    /**
+     * Read part of raw recording signals. This method should only be used for data formats that support data units.
+     * @param start - Start time as seconds.
+     * @param end - End time as seconds.
+     * @param unknownData - Is the signal data unknown, or especially, can it contain unknown interruptions. If true, final end time is corrected to contain new interruptions (default true).
+     * @param raw - Return raw In16 signals instead of physical signals (default false).
+     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch of the underlying file part.
+     * @returns Promise with signals and corrected start and end times.
+     */
+    async _readSignalPart (start: number, end: number, unknownData = true, raw = false, signal?: AbortSignal)
+        : Promise<SignalCachePart & Omit<SignalDecodeResult, "signals"> | null>
+    {
+        // Check that all required parameters are set.
+        if (
+            !this._decoder ||
+            !this._dataUnitDuration || !this._dataUnitSize || !this._dataUnitSize || !this._totalRecordingLength
+        ) {
+            Log.error(`Cannot read file part, study has not been set up yet.`, SCOPE)
+            return null
+        }
+        if (!this._header) {
+            Log.error(`Cannot read file part, study header has not been set.`, SCOPE)
+            return null
+        }
+        if (this._mutex && !this._isMutexReady) {
+            Log.error(`Cannot read file part before signal cache has been initiated.`, SCOPE)
+            return null
+        }
+        if (start < 0 || start >= this._totalRecordingLength) {
+            Log.error(`Requested signal range ${start} - ${end} was out of recording bounds.`, SCOPE)
+            return null
+        }
+        if (start >= end) {
+            Log.error(`Requested signal range ${start} - ${end} was empty or invalid.`, SCOPE)
+            return null
+        }
+        if (end > this._totalRecordingLength) {
+            end = this._totalRecordingLength
+        }
+        const priorGaps = start > 0 ? this._getInterruptionTimeBetween(0, start) : 0
+        const innerGaps = this._getInterruptionTimeBetween(start, end)
+        const fileStart = start - priorGaps
+        const fileEnd = end - priorGaps - innerGaps
+        // readPartFromFile performs its own interruption detection.
+        const filePart = await this._readPartFromFile(start, end - start, signal)
+        if (!filePart) {
+            Log.error(`File loader couldn't load signal part between ${fileStart}-${fileEnd}.`, SCOPE)
+            return { signals: [], start: start, end: end }
+        }
+        // Resolve the fetched unit range now, with the same interruption table the fetch used —
+        // the decode below can add new interruptions, after which the same conversion would
+        // yield different indices than the ones actually read. Mirrors `_readPartFromFile`.
+        const exploredUnitStart = Math.max(0, Math.floor(this._timeToDataUnitIndex(start)))
+        const exploredUnitEnd = Math.min(
+            this._timeToDataUnitEnd(end),
+            this._dataUnitCount
+        )
+        const recordsPerSecond = 1/this._dataUnitDuration
+        // This block is meant to catch possible errors in the decoder and signal interpolation.
+        try {
+            // Slice a part of the file to process.
+            const startPos = Math.round((start - filePart.start)*this._dataUnitSize*recordsPerSecond)
+            const endPos = startPos + Math.round((filePart.dataLength)*this._dataUnitSize*recordsPerSecond)
+            if (startPos < 0) {
+                Log.error(`File starting position is smaller than zero (${startPos})!`, SCOPE)
+                throw new Error()
+            }
+            if (startPos >= endPos) {
+                Log.error(`File starting position is greater than ending position (${startPos} > ${endPos})!`, SCOPE)
+                throw new Error()
+            }
+            if (endPos > filePart.data.size) {
+                Log.warn(
+                    `File ending position is greater than the file size (${endPos} > ${filePart.data.size})!`,
+                SCOPE)
+                filePart.dataLength = (filePart.data.size - startPos)/(this._dataUnitSize*recordsPerSecond)
+            }
+            const chunk = filePart.data.slice(startPos, Math.min(endPos, filePart.data.size))
+            const chunkBuffer = await chunk.arrayBuffer()
+            // Byte offset is always 0, as we slice the data to start from the correct position.
+            // Add up all interruptions until this point.
+            const sigData = this._decoder.decodeData(
+                                this._fileTypeHeader,
+                                chunkBuffer,
+                                0,
+                                (start - priorGaps)*recordsPerSecond,
+                                filePart.dataLength/this._dataUnitDuration,
+                                priorGaps,
+                                raw
+                            )
+            if (!sigData?.signals) {
+                return {
+                    signals: [],
+                    start: start,
+                    end: end,
+                }
+            }
+            // Cache possible new events.
+            if (sigData.events?.length) {
+                this.addNewEvents(...sigData.events)
+            }
+            if (sigData.interruptions?.size) {
+                this.addNewInterruptions(sigData.interruptions)
+                if (unknownData) {
+                    // Include new interruptions to end time.
+                    let total = 0
+                    for (const intr of sigData.interruptions.values()) {
+                        total += intr
+                    }
+                    end += total - innerGaps // Total minus already known interruptions.
+                }
+            }
+            // The decoded units' timing TALs are now known; advance the exploration frontier
+            // (no-op unless the range is contiguous with the already-explored span).
+            this._extendExploredUnits(exploredUnitStart, exploredUnitEnd)
+            // Construct a cache object to return the signal data in.
+            const cacheSignals = [] as SignalCachePart["signals"]
+            for (let i=0; i<sigData.signals.length; i++) {
+                const sigSr = this._header.signals[i].samplingRate
+                const isAnnotation = this._header.signals[i].modality === 'annotation'
+                                     ? true : false
+                cacheSignals.push({
+                    data: isAnnotation ? new Float32Array() : new Float32Array(sigData.signals[i]),
+                    samplingRate: isAnnotation ? 0 : sigSr,
+                })
+            }
+            // Setup-declared derivations are appended here, and again in every format that
+            // overrides this method, but the values that survive are the ones
+            // `_finaliseSignalPart` recomputes once the polarity correction has been applied.
+            // Each derivation contributes one extra cache slot after the source ones — the indices
+            // line up with the slots `setupMutex` / `setupCache` allocated. Computed against raw
+            // (unfiltered) samples so display filters apply downstream in the montage processor.
+            for (const slot of this._derivationSlots) {
+                cacheSignals.push({
+                    data: this._materialiseDerivation(slot, cacheSignals),
+                    samplingRate: slot.samplingRate,
+                })
+            }
+            return {
+                signals: cacheSignals,
+                start: start,
+                end: end,
+                events: sigData.events,
+                interruptions: sigData.interruptions,
+            }
+        } catch (e: unknown) {
+            Log.error(
+                `Failed to load signal part between ${start} and ${end}: ${(e as Error).message}`,
+                SCOPE,
+                e as Error
+            )
+            return null
+        }
+    }
+
+    /**
+     * Level 1 of the three-level cache lifecycle, signal-reader flavour.
+     * Cancels in-flight caching processes (so async `_readAndCachePart` calls
+     * that are awaiting between yields don't resume and write into the
+     * about-to-be-rebound mutex), clears the process list, and hands off to
+     * the mutex to release its array views while preserving layout.
+     *
+     * The previous behaviour folded this work into `releaseCache` (Level 2)
+     * as a band-aid against the race; promoting it to its own Level keeps the
+     * cleanup synchronous and pre-release, and lets callers that intend to
+     * reuse the mutex shell (re-activation path) avoid the full Level 2
+     * teardown.
+     */
+    async releaseSignalArrays () {
+        // The rolling window's backing buffer is going away: supersede every queued and
+        // in-flight window op so nothing touches the released buffer afterwards, and mark all
+        // blocks not-resident so a later rebind reloads them instead of trusting flags from the
+        // previous tenancy.
+        this._opQueue.supersedeAll()
+        for (const block of this._dataBlocks) {
+            block.loaded = false
+        }
+        // Signal every running loop to exit at its next iteration.
+        for (const proc of this._cacheProcesses) {
+            proc.continue = false
+        }
+        // CRITICAL: drain any in-flight `_readAndCachePart` chunks before
+        // proceeding. `proc.continue = false` only stops the loop at its NEXT
+        // iteration check — the currently-running chunk will still complete and
+        // post its `cache-signals` progress message. If we cleared the process
+        // list and let the release ack reach the main thread before that final
+        // message did, the receiver-side `signalCacheStatus = [0, 0]` reset on
+        // reactivation would have to defend against a stale message arriving
+        // late (the Session 2026-05-18 band-aid). Awaiting the in-flight read
+        // here guarantees postMessage ordering: every progress message lands on
+        // the main thread *before* the release ack, so no defensive reset is
+        // needed downstream.
+        await Promise.all(this._cacheProcesses.map(p => p.inFlightRead ?? Promise.resolve()))
+        this._cacheProcesses.length = 0
+        this._loadedParts.length = 0
+        // The same guarantee for the rolling-window path, which runs through the op queue and has
+        // no cache process to await. `supersedeAll` fires the in-flight op's abort signal and
+        // returns immediately; the signal only reaches that op's fetch, so a load already past it
+        // and inside `insertSignals` carries on writing. Releasing the views underneath it lands
+        // that write on whatever occupies the region next.
+        await this._opQueue.whenIdle()
+        await super.releaseSignalArrays()
+    }
+
+    /**
      * Serialised, view-anchored signal read (the rolling-cache request protocol). Ensures the
      * rolling window covers `range` — sliding if needed — and resolves with the data or an
      * explicit pending/error state; see the SignalRequest type for the full contract.
@@ -1220,834 +2057,6 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         return { status: 'pending', ready }
     }
 
-    async readFileFromUrl (url?: string) {
-        const headers = new Headers()
-        if (this._authHeader) {
-            headers.set('Authorization', this._authHeader)
-        }
-        try {
-            const response = await resilientFetch(url || this._url, { headers }, {
-                category: 'file',
-                registry: networkBreakers,
-            })
-            const blobFile = await response.blob()
-            this._file = {
-                data: new File([blobFile], "recording"),
-                dataLength: this._totalDataLength,
-                start: 0,
-                length: this._totalRecordingLength,
-            }
-            return true
-        } catch (reason) {
-            // resilientFetch threw a terminal NetworkError (or the blob read failed).
-            Log.error(`Error loading file from URL '${url || this._url}':`, SCOPE, reason as Error)
-            return false
-        }
-    }
-
-    /**
-     * Partition the recording into fixed-duration data blocks and decide whether the rolling-window
-     * cache strategy applies. Idempotent: re-running with the same recording dimensions produces the
-     * same table.
-     *
-     * After this method runs:
-     * - {@link _dataBlocks} contains one entry per block of `dataBlockDuration` seconds, in data-time
-     *   (gap-exclusive). The final block may be shorter if the recording length is not a multiple of
-     *   the block duration. Each entry has `data = null` initially.
-     * - {@link _maxDataBlocks} is the maximum number of blocks that can be held in memory at once,
-     *   given the configured `maxLoadCacheSize` and the per-second byte rate of the recording.
-     * - {@link _useRolling} is `true` only when the full recording cannot fit in the cache. When
-     *   `false` the existing full-load path is used and the block table is informational only.
-     *
-     * Block sizing is in data-time, not wall-clock time, so EDF+D interruptions do not shrink or
-     * stretch blocks. The four-case dispatch in `cacheSignals` uses these block bounds to decide
-     * which block(s) to load or evict as the active view crosses boundaries.
-     */
-    protected _buildDataBlocks () {
-        this._dataBlocks.length = 0
-        if (!this._header || !this._dataUnitDuration || !this._dataUnitCount || !this._dataUnitSize) {
-            // Recording dimensions not yet known; nothing to partition.
-            this._maxDataBlocks = 0
-            this._useRolling = false
-            return
-        }
-        const blockDurationCap = this.SETTINGS.app.dataBlockDuration || 3600
-        const maxCacheBytes = this.SETTINGS.app.maxLoadCacheSize || 0
-        const conversionFactor = 4 / this._dataEncoding.BYTES_PER_ELEMENT
-        const totalSignalDataSize = this._dataUnitSize * this._dataUnitCount * conversionFactor
-        // Compute the adaptive block duration. Goal: 3 blocks of `blockDuration` seconds must fit in
-        // ~95 % of `maxLoadCacheSize` worth of channel sample bytes, then clamp to a usable range.
-        // The 5 % margin covers the per-channel and per-mutex metadata overhead so the SAB never
-        // exactly fills, which can fail `setDataArrays` on integer rounding.
-        const bytesPerSecond = this._header.signals.reduce(
-            (total, sig) => total + (sig.modality === 'annotation' ? 0 : sig.samplingRate * 4),
-            0
-        )
-        const idealBlockDuration = bytesPerSecond > 0
-            ? Math.floor(maxCacheBytes * 0.95 / (3 * bytesPerSecond))
-            : blockDurationCap
-        // Hard floor of 60 s — going lower makes block transitions fire too frequently to be useful.
-        // Soft ceiling at `dataBlockDuration` setting (default 60 min) — blocks much larger than the
-        // user's view page don't help and just delay individual block loads.
-        const ROLLING_BLOCK_FLOOR = 60
-        const blockDuration = Math.max(ROLLING_BLOCK_FLOOR, Math.min(blockDurationCap, idealBlockDuration))
-        // Round block size up to the next whole number of data records so block boundaries align
-        // with record boundaries — that's what `Range:` requests can address atomically.
-        const recordsPerBlock = Math.max(1, Math.ceil(blockDuration / this._dataUnitDuration))
-        const blockSeconds = recordsPerBlock * this._dataUnitDuration
-        const blockBytes = recordsPerBlock * this._dataUnitSize
-        this._blockDuration = blockSeconds
-        const totalBlocks = Math.ceil(this._dataUnitCount / recordsPerBlock)
-        for (let i = 0; i < totalBlocks; i++) {
-            const startRecord = i * recordsPerBlock
-            const endRecord = Math.min(startRecord + recordsPerBlock, this._dataUnitCount)
-            this._dataBlocks.push({
-                startRecord,
-                endRecord,
-                startTime: startRecord * this._dataUnitDuration,
-                endTime: endRecord * this._dataUnitDuration,
-                startBytePos: this._dataOffset + startRecord * this._dataUnitSize,
-                endBytePos: this._dataOffset + endRecord * this._dataUnitSize,
-                data: null,
-                loaded: false,
-            })
-        }
-        const blockSignalDataSize = blockBytes * conversionFactor
-        if (maxCacheBytes >= totalSignalDataSize) {
-            // Full-load path: pretend the cache can hold every block.
-            this._maxDataBlocks = totalBlocks
-            this._useRolling = false
-        } else {
-            // Rolling path. The window is a fixed THREE blocks — the same count the mutex buffer is
-            // sized for (`_blockDuration * 3` in setupMutex) and that the resource's memory budget
-            // requests from the manager (`3 * blockDuration` per channel). `_maxDataBlocks` MUST
-            // match that allocation, otherwise `_slideToBlock` builds a window narrower than the
-            // buffer and the shrink logic pushes the centre block to the window edge — the cache
-            // then loads ahead of (or behind) the view. `blockDuration` was already chosen so three
-            // blocks fit in ~95 % of the budget, so three always fit; deriving the count from a
-            // second `floor(maxCacheBytes / blockSignalDataSize)` formula (rounded-up block size vs.
-            // full budget) is what previously produced a stray 2 on some recordings.
-            this._maxDataBlocks = Math.min(ROLLING_WINDOW_BLOCKS, totalBlocks)
-            this._useRolling = true
-            // Diagnostic only: how many blocks the raw budget would hold. If this drops below the
-            // window size the adaptive block duration hit its 60 s floor and the budget is genuinely
-            // too small — a misconfiguration the failsafe elsewhere should have refused.
-            const budgetBlocks = Math.max(0, Math.floor(maxCacheBytes / blockSignalDataSize))
-            if (budgetBlocks < ROLLING_WINDOW_BLOCKS) {
-                Log.warn(
-                    `Cache size ${maxCacheBytes} bytes fits only ${budgetBlocks} block(s) of ` +
-                    `${blockSeconds.toFixed(1)} s each for this recording; the rolling window needs ` +
-                    `${ROLLING_WINDOW_BLOCKS}.`,
-                    SCOPE
-                )
-            }
-        }
-        // TODO: Remove once rolling window cache is implemented.
-        Log.info(
-            `Partitioned recording into ${totalBlocks} block(s) of ${recordsPerBlock} record(s) ` +
-            `(${blockSeconds.toFixed(1)} s each, ideal=${idealBlockDuration}s cap=${blockDurationCap}s); ` +
-            `max ${this._maxDataBlocks} concurrent in cache, rolling=${this._useRolling}.`,
-            SCOPE
-        )
-    }
-
-    /**
-     * Load one data block's worth of raw signal into the cache, a part of `dataBlockChunkDuration`
-     * at a time through {@link _loadBlockPart}: each part is fetched via the existing
-     * {@link _readSignalPart} path (HTTP `Range:` or `File.slice()` plus decoder + interruption
-     * handling), inserted into the cache via {@link insertSignals} and announced before the next is
-     * read. The mutex side handles cache-relative addressing — each insert is keyed by the part's
-     * absolute data-time start, and the mutex writes to the correct offset inside its current
-     * `RANGE_START`/`RANGE_END` window.
-     *
-     * Sets `_dataBlocks[idx].data` to a sentinel non-null value on success so callers can tell
-     * "this block has been loaded since the last slide" from `data === null`. The actual sample
-     * bytes live in the SAB-backed mutex, not in this field — keeping a parallel copy would
-     * defeat the rolling cache's memory savings.
-     *
-     * An abort via `signal` (supersession or load timeout) returns false without logging an
-     * error and leaves `loaded` false, so the block is simply fetched again the next time the
-     * window needs it.
-     */
-    protected async _loadBlock (idx: number, signal?: AbortSignal): Promise<boolean> {
-        if (idx < 0 || idx >= this._dataBlocks.length) {
-            Log.warn(`Block index ${idx} is out of range [0, ${this._dataBlocks.length}).`, SCOPE)
-            return false
-        }
-        const block = this._dataBlocks[idx]
-        if (block.loaded) {
-            // Already loaded for the current window.
-            return true
-        }
-        if (!this._cache) {
-            Log.error(`Cannot load block ${idx}, cache has not been initialized.`, SCOPE)
-            return false
-        }
-        try {
-            // The block is read in parts of `dataBlockChunkDuration`, each inserted and announced as
-            // it lands, so a viewer waiting on the view's range can draw it as soon as the part
-            // holding it is in. Read whole, an hour-long block of a dense recording keeps the plot
-            // empty for the entire read, though the view needs minutes of it at most.
-            const unitsPerPart = Math.max(
-                1,
-                Math.floor((this.SETTINGS.app.dataBlockChunkDuration || 0)/this._dataUnitDuration)
-            )
-            const partSeconds = this.SETTINGS.app.dataBlockChunkDuration > 0
-                                ? unitsPerPart*this._dataUnitDuration
-                                : block.endTime - block.startTime
-            const yieldMs = this.SETTINGS.app.signalLoadingYieldMs ?? 50
-            for (let partStart = block.startTime; partStart < block.endTime; partStart += partSeconds) {
-                if (signal?.aborted) {
-                    Log.debug(`Block ${idx} load was aborted.`, SCOPE)
-                    return false
-                }
-                const partEnd = Math.min(partStart + partSeconds, block.endTime)
-                if (!await this._loadBlockPart(idx, partStart, partEnd, signal)) {
-                    return false
-                }
-                if (partEnd < block.endTime && yieldMs > 0) {
-                    // The same breathing room the full-cache fill gives the consumer between chunks.
-                    await sleep(yieldMs)
-                }
-            }
-            // Mark as loaded. The actual samples live in the SAB-backed mutex; the `loaded`
-            // flag just tracks "this block has data in the current window" to avoid redundant
-            // re-loads on subsequent `_slideToBlock` calls that don't change the window. A block
-            // whose load stopped part-way stays unloaded and is read again in full.
-            block.loaded = true
-            return true
-        } catch (e: unknown) {
-            if (signal?.aborted) {
-                Log.debug(`Block ${idx} load was aborted.`, SCOPE)
-                return false
-            }
-            Log.error(`Failed to load block ${idx}: ${(e as Error).message}.`, SCOPE, e as Error)
-            return false
-        }
-    }
-
-    /**
-     * Read the part of block `idx` between `startTime` and `endTime` (data time), insert it into the
-     * cache and announce it with a `cache-signals` update. Returns false when the read yields
-     * nothing; a throw, including an abort, reaches {@link _loadBlock}.
-     * @param idx - Index of the block the part belongs to, for messages.
-     * @param startTime - Start of the part in data time (gap-exclusive seconds).
-     * @param endTime - End of the part in data time.
-     * @param signal - Abort signal of the block load.
-     */
-    protected async _loadBlockPart (idx: number, startTime: number, endTime: number, signal?: AbortSignal) {
-        // Part bounds are data-time (gap-exclusive) but `_readSignalPart` takes recording
-        // time — it subtracts prior interruption time itself, and the mutex insert converts
-        // the result back to cache time. Passing data-time bounds directly would subtract
-        // the gaps twice, fetching file positions earlier than this part for every part
-        // past the first interruption. The conversion uses the known gap table, which is
-        // exact for blocks within (or adjacent to) the explored span — the only blocks a
-        // clamped slide can target.
-        const readStart = this._cacheTimeToRecordingTime(startTime)
-        const readEnd = endTime >= this._totalDataLength
-                        ? this._totalRecordingLength
-                        : this._cacheTimeToRecordingTime(endTime)
-        if (readStart === NUMERIC_ERROR_VALUE || readEnd === NUMERIC_ERROR_VALUE) {
-            Log.error(`Cannot load block ${idx}, block bounds failed recording-time conversion.`, SCOPE)
-            return false
-        }
-        const newSignals = await this._readSignalPart(readStart, readEnd, true, false, signal)
-        if (!newSignals || !newSignals.signals.length) {
-            Log.warn(`Block ${idx} read returned no signals.`, SCOPE)
-            return false
-        }
-        this._finaliseSignalPart(newSignals)
-        if (this.discontinuous) {
-            newSignals.start = this._recordingTimeToCacheTime(newSignals.start)
-            newSignals.end = this._recordingTimeToCacheTime(newSignals.end)
-        }
-        if (!this._cache) {
-            // Released while the part was being read; there is nowhere to put it.
-            return false
-        }
-        await this._cache.insertSignals(newSignals)
-        // Notify the main thread that new data has been loaded. The viewer watches
-        // `signalCacheStatus` property changes that are driven by these `cache-signals`
-        // updates to decide when to render; without this dispatch the renderer would never
-        // know the rolling cache has fresh samples and would show blank channels even though
-        // the SAB-backed mutex holds the data.
-        //
-        // `getSignalUpdatedRange()` returns positions *within the cache buffer* (in seconds);
-        // when the rolling cache has slid past time 0, the absolute recording-time range is
-        // offset by `cacheRange.start`. For the full-cache path `cacheRange.start === 0` so
-        // adding it is harmless.
-        const [progressStart, progressEnd] = await this._cachedRecordingRange()
-        if (this._updateCallback) {
-            this._updateCallback({
-                action: 'cache-signals',
-                events: this.getEvents([readStart, readEnd]),
-                exploredEnd: this._exploredRecordingEnd(),
-                interruptions: this.getInterruptions(undefined, true),
-                range: [progressStart, progressEnd],
-                success: true,
-            })
-        }
-        this._notifyDataWaiters(progressStart, progressEnd)
-        for (const listener of [...this._pendingSlide?.listeners ?? []]) {
-            listener()
-        }
-        return true
-    }
-
-    /**
-     * Record a part the full-load path has written, merging it with the parts it overlaps or touches.
-     * @param start - Start of the part in cache time.
-     * @param end - End of the part in cache time.
-     */
-    protected _addLoadedPart (start: number, end: number) {
-        if (!(end > start)) {
-            return
-        }
-        // Part bounds are products of record indices and the unit duration, so two parts that meet can disagree in
-        // the last bits.
-        const tolerance = 1e-6
-        const merged = [] as [number, number][]
-        let part: [number, number] = [start, end]
-        for (const loaded of this._loadedParts) {
-            if (loaded[1] < part[0] - tolerance || loaded[0] > part[1] + tolerance) {
-                merged.push(loaded)
-            } else {
-                part = [Math.min(part[0], loaded[0]), Math.max(part[1], loaded[1])]
-            }
-        }
-        merged.push(part)
-        merged.sort((a, b) => a[0] - b[0])
-        this._loadedParts = merged
-    }
-
-    /**
-     * Whether the full-load path has loaded `range` (recording time) whole; a range running past the end of the data
-     * counts as loaded when a loaded run reaches the end.
-     * @param range - The range to test.
-     */
-    protected _isRangeLoaded (range: number[]) {
-        // The conversion refuses a time outside the recording, which a view can extend past at either edge.
-        const clamp = (time: number) => Math.max(0, Math.min(time, this._totalRecordingLength))
-        const start = this._recordingTimeToCacheTime(clamp(range[0]))
-        const end = this._recordingTimeToCacheTime(clamp(range[1]))
-        if (start === NUMERIC_ERROR_VALUE || end === NUMERIC_ERROR_VALUE) {
-            return false
-        }
-        const tolerance = 1e-6
-        return this._loadedParts.some(([runStart, runEnd]) =>
-            runStart <= start + tolerance && (runEnd >= end - tolerance || runEnd >= this._totalDataLength - tolerance)
-        )
-    }
-
-    /**
-     * The loaded run to report as the cache range, in cache time: the run holding the view position, or the run at
-     * `latest` when the view lies in none. A view in a gap is shown the run the fill is extending, which moves with
-     * every part it reads, and a view inside a run is not shown a part loaded elsewhere, which changes nothing it
-     * draws.
-     * @param latest - Cache-time position inside the part written last.
-     */
-    protected _reportedLoadedRun (latest: number): [number, number] {
-        const runAt = (time: number) => this._loadedParts.find(([runStart, runEnd]) =>
-            runStart <= time && (time < runEnd || runEnd >= this._totalDataLength)
-        )
-        const anchor = this._recordingTimeToCacheTime(
-            Math.max(0, Math.min(this._viewAnchor, this._totalRecordingLength))
-        )
-        const run = (anchor !== NUMERIC_ERROR_VALUE && runAt(anchor)) || runAt(latest)
-        return run ? [run[0], run[1]] : [latest, latest]
-    }
-
-    /**
-     * The range the cache holds, in recording time. `getSignalUpdatedRange()` returns positions
-     * within the cache buffer; when the rolling cache has slid past time 0 the absolute range is
-     * offset by the cache range's start, which is 0 on the full-cache path.
-     */
-    protected async _cachedRecordingRange (): Promise<[number, number]> {
-        const updated = await this.getSignalUpdatedRange()
-        const cacheRange = await this._getSignalCacheRange()
-        // Progress reports in recording time — see `_cacheRangeToRecordingRange` for why.
-        return this._cacheRangeToRecordingRange(cacheRange.start + updated.start, cacheRange.start + updated.end)
-    }
-
-    /**
-     * Resolve every waiting read whose requested range the caching loop has now covered, and drop
-     * it from the list. Each waiter also removes its own entry once it resumes, so an entry settled
-     * here is merely gone sooner; removing it immediately keeps a long-lived loop from re-resolving
-     * an already-settled promise on every progress report.
-     * @param progressStart - Start of the newly covered range, in cache time.
-     * @param progressEnd - End of the newly covered range, in cache time.
-     */
-    protected _notifyDataWaiters (progressStart: number, progressEnd: number) {
-        if (!this._awaitData.length) {
-            return
-        }
-        for (let i=this._awaitData.length-1; i>=0; i--) {
-            const waiter = this._awaitData[i]
-            if (waiter.range[0] >= progressStart && waiter.range[1] <= progressEnd) {
-                Log.debug(`Awaited data loaded, resolving.`, SCOPE)
-                this._awaitData.splice(i, 1)
-                clearTimeout(waiter.timeout as number)
-                waiter.resolve()
-            }
-        }
-    }
-
-    /**
-     * Convert a cache-time (gap-exclusive) range to recording time for progress reporting.
-     * `signalCacheStatus` consumers — the navigator's cache display, view-coverage checks —
-     * compare against recording-time view positions; on a discontinuous file the raw cache-time
-     * range lags recording time by the accumulated interruption total, which shows up as the
-     * cache display "falling behind" the actually covered span. Values are clamped to the data
-     * length before conversion; a failed conversion falls back to the raw value.
-     */
-    protected _cacheRangeToRecordingRange (start: number, end: number): [number, number] {
-        const convert = (time: number) => {
-            const clamped = Math.max(0, Math.min(time, this._totalDataLength))
-            const converted = this._cacheTimeToRecordingTime(clamped)
-            return converted === NUMERIC_ERROR_VALUE ? time : converted
-        }
-        return [convert(start), convert(end)]
-    }
-
-    /**
-     * Mark a block as no longer present in the cache window. The SAB-side eviction is performed
-     * by {@link BiosignalMutex.setSignalRange} inside {@link _slideToBlock}; this method just
-     * clears the block-table entry so `_loadBlock` knows the data needs to be fetched again
-     * if the window slides back over it.
-     */
-    protected _evictBlock (idx: number): void {
-        if (idx >= 0 && idx < this._dataBlocks.length) {
-            this._dataBlocks[idx].loaded = false
-        }
-    }
-
-    /**
-     * Locate the data block that contains the given recording-time position.
-     *
-     * `startFrom` arrives in recording time (the UI viewport's gap-inclusive time base), but the
-     * block boundaries are in data-time (gap-exclusive) — convert before the scan. On a
-     * discontinuous file the two bases diverge by the accumulated interruption time, and scanning
-     * with recording time selects a block ahead of the view by exactly that amount, loading the
-     * cache window ahead of what the user is looking at.
-     *
-     * For positions at or past the last block's `endTime` (e.g. the user navigates to the very
-     * end of the recording where the position can equal totalDataLength), defaults to the last
-     * block instead of falling through to 0 — sliding back to block 0 would be the opposite of
-     * what the user requested.
-     */
-    protected _viewBlockForPosition (startFrom: number): number {
-        // On a restricted recording (discontinuous without a complete interruption table) a
-        // position beyond the explored span cannot be trusted — the conversion below would
-        // silently ignore unseen gaps. Clamp the target to the frontier; loading blocks at the
-        // frontier is what pushes it forward.
-        const exploredLimit = this._exploredRecordingEnd()
-        if (exploredLimit >= 0 && startFrom > exploredLimit) {
-            startFrom = exploredLimit
-        }
-        const convertedStart = this._recordingTimeToCacheTime(
-            Math.min(startFrom, this._totalRecordingLength)
-        )
-        const dataTimeStart = convertedStart === NUMERIC_ERROR_VALUE ? startFrom : convertedStart
-        let viewBlock = this._dataBlocks.length - 1
-        if (dataTimeStart < this._dataBlocks[0].startTime) {
-            viewBlock = 0
-        } else {
-            for (let i = 0; i < this._dataBlocks.length; i++) {
-                if (this._dataBlocks[i].startTime <= dataTimeStart && this._dataBlocks[i].endTime > dataTimeStart) {
-                    viewBlock = i
-                    break
-                }
-            }
-        }
-        return viewBlock
-    }
-
-    /**
-     * Compute the rolling-window block span and data-time range for a window centred on
-     * `centerIdx`. Targets exactly `min(ROLLING_WINDOW_BLOCKS, _maxDataBlocks, totalBlocks)`
-     * blocks: at the leading/trailing edge of the recording, "centre" doesn't have a block to
-     * its left/right — the window extends the other direction so it keeps the same width, which
-     * keeps the mutex's RANGE_START / RANGE_END stable for the initial call and avoids the
-     * costly contain/contract paths in {@link BiosignalMutex.setSignalRange}.
-     *
-     * Returns null when the reader is not in rolling mode or has no block table.
-     */
-    protected _windowForCenter (centerIdx: number):
-        { firstIdx: number, secondIdx: number, rangeStart: number, rangeEnd: number } | null
-    {
-        if (!this._useRolling || !this._dataBlocks.length) {
-            return null
-        }
-        const lastIdx = this._dataBlocks.length - 1
-        const targetCount = Math.min(ROLLING_WINDOW_BLOCKS, this._maxDataBlocks, lastIdx + 1)
-        let firstIdx = Math.max(0, centerIdx - 1)
-        let secondIdx = Math.min(lastIdx, centerIdx + 1)
-        while (secondIdx - firstIdx + 1 < targetCount) {
-            if (firstIdx > 0) {
-                firstIdx -= 1
-            } else if (secondIdx < lastIdx) {
-                secondIdx += 1
-            } else {
-                // Recording is shorter than the target count of blocks; use what we have.
-                break
-            }
-        }
-        // Shrink (shouldn't happen with the expansion logic above, but stay defensive).
-        if (secondIdx - firstIdx + 1 > targetCount) {
-            if (centerIdx - firstIdx >= secondIdx - centerIdx) {
-                firstIdx = secondIdx - targetCount + 1
-            } else {
-                secondIdx = firstIdx + targetCount - 1
-            }
-        }
-        const rangeStart = this._dataBlocks[firstIdx].startTime
-        // Clamp the end at the recording duration — the last block may be shorter than a full
-        // `dataBlockDuration` and the mutex's allocated range starts at `cacheProps.start = 0`.
-        const rangeEnd = Math.min(this._dataBlocks[secondIdx].endTime, this._totalDataLength)
-        return { firstIdx, secondIdx, rangeStart, rangeEnd }
-    }
-
-    /**
-     * Build the queue ops that move the rolling window to `win`: one `invalidate` op (mutex
-     * range update + block-table eviction; a same-range update short-circuits inside
-     * {@link BiosignalMutex.setSignalRange}) followed by one abortable, timeout-guarded `load`
-     * op per target block that is not resident. Load failures push the block index onto
-     * `failures`; an abort (supersession) pushes nothing. The ops are built, not enqueued —
-     * the caller enqueues them together with whatever completion op it needs.
-     */
-    protected _buildSlideOps (
-        win: { firstIdx: number, secondIdx: number, rangeStart: number, rangeEnd: number },
-        stream: string,
-        settleSuperseded: () => void,
-        failures: number[],
-    ): ReaderOp[] {
-        const ops: ReaderOp[] = [{
-            kind: 'invalidate',
-            stream,
-            settleSuperseded,
-            run: async () => {
-                // For a forward slide (rangeStart > oldStart) the mutex shifts in-window data
-                // down to position 0; for a backward slide (rangeEnd < oldEnd) it shifts data up.
-                await this._mutex?.setSignalRange(win.rangeStart, win.rangeEnd)
-                for (let i = 0; i < this._dataBlocks.length; i++) {
-                    if (i < win.firstIdx || i > win.secondIdx) {
-                        this._evictBlock(i)
-                    }
-                }
-            },
-        }]
-        for (let i = win.firstIdx; i <= win.secondIdx; i++) {
-            if (this._dataBlocks[i].loaded) {
-                continue
-            }
-            const idx = i
-            ops.push({
-                kind: 'load',
-                stream,
-                settleSuperseded,
-                run: async (signal) => {
-                    // Merge the op's supersede signal with the per-load timeout so neither a
-                    // superseded target nor a hung fetch can hold the queue.
-                    const merged = new AbortController()
-                    const onAbort = () => merged.abort()
-                    signal.addEventListener('abort', onAbort)
-                    const timeout = setTimeout(onAbort, GenericSignalReader.LOAD_BLOCK_TIMEOUT)
-                    try {
-                        const ok = await this._loadBlock(idx, merged.signal)
-                        if (!ok && !signal.aborted) {
-                            failures.push(idx)
-                        }
-                    } finally {
-                        clearTimeout(timeout as unknown as number)
-                        signal.removeEventListener('abort', onAbort)
-                    }
-                },
-            })
-        }
-        return ops
-    }
-
-    /**
-     * Enqueue a coordinated read of `range` on the operation queue and resolve with its result:
-     * the read part, null on a read failure, or the string 'superseded' when a newer same-stream
-     * request dropped the op before it ran.
-     */
-    protected _enqueueRead (
-        range: number[],
-        config: ConfigChannelFilter | undefined,
-        stream: string,
-    ): Promise<SignalCachePart | null | 'superseded'> {
-        return new Promise((resolve) => {
-            let settled = false
-            const settle = (value: SignalCachePart | null | 'superseded') => {
-                if (!settled) {
-                    settled = true
-                    resolve(value)
-                }
-            }
-            this._opQueue.enqueue({
-                kind: 'read',
-                stream,
-                settleSuperseded: () => settle('superseded'),
-                run: async (signal) => {
-                    if (signal.aborted) {
-                        settle('superseded')
-                        return
-                    }
-                    try {
-                        settle(await this.getSignals(range, config))
-                    } catch (e: unknown) {
-                        Log.error(`Coordinated read failed: ${(e as Error).message}.`, SCOPE, e as Error)
-                        settle(null)
-                    }
-                },
-            })
-        })
-    }
-
-    /**
-     * Slide the rolling-window cache so that the blocks around `centerIdx` are the ones held in
-     * the mutex. The slide runs on the operation queue as an invalidate op plus one load op per
-     * missing block, so it is serialised against every coordinated read and any pending
-     * view-stream ops for an older target are superseded first (newest target wins). Existing
-     * in-window data is preserved via {@link BiosignalMutex.setSignalRange}.
-     *
-     * Resolves true when the window is established (or a newer slide superseded this one —
-     * the newer op carries the work), false when a block load failed. Given a `position`, it
-     * resolves true as soon as the data unit at that position is in the new window instead: a
-     * block is read in parts, and a caller positioning the cache for a view should not wait for
-     * the hours of window around it. A read that then finds the view only partly cached comes
-     * back short, and the next cache update draws the rest.
-     * @param centerIdx - Index of the block to center the window on.
-     * @param position - Recording-time position the caller needs, usually the view start.
-     */
-    protected async _slideToBlock (centerIdx: number, position?: number): Promise<boolean> {
-        if (!this._useRolling || !this._mutex || !this._dataBlocks.length) {
-            return false
-        }
-        const win = this._windowForCenter(centerIdx)
-        if (!win) {
-            return false
-        }
-        const pending = this._pendingSlide
-        if (!pending || pending.firstIdx !== win.firstIdx || pending.secondIdx !== win.secondIdx) {
-            // Logged only for a slide that starts; a request joining one in progress queues nothing.
-            const blocksToLoadCount = this._dataBlocks
-                .slice(win.firstIdx, win.secondIdx + 1)
-                .filter(b => !b.loaded).length
-            Log.info(
-                `_slideToBlock(center=${centerIdx}): window=[${win.firstIdx},${win.secondIdx}] ` +
-                `range=[${win.rangeStart},${win.rangeEnd}]s blocksToLoad=${blocksToLoadCount}`,
-                SCOPE
-            )
-        }
-        const slide = this._startSlide(win)
-        if (position !== undefined) {
-            const range = [position, Math.min(position + this._dataUnitDuration, this._totalRecordingLength)]
-            await this._awaitSlideCoverage(slide, range)
-            if (slide.invalidated && await this._isRangeCached(range)) {
-                return true
-            }
-        }
-        return await slide.done
-    }
-
-    /**
-     * Queue the ops that put window `win` in place — an invalidate, one load per missing block and
-     * a completion marker — or join the slide already queued for the same window. A slide to any
-     * other window supersedes the pending view-stream ops first (newest target wins).
-     *
-     * Joining is what keeps a block load from restarting: the load reports each part it reads, and
-     * every report brings the viewer back to ask for the window being loaded.
-     * @param win - The window to put in place, as {@link _windowForCenter} gives it.
-     */
-    protected _startSlide (win: { firstIdx: number, secondIdx: number, rangeStart: number, rangeEnd: number }) {
-        const pending = this._pendingSlide
-        if (pending && pending.firstIdx === win.firstIdx && pending.secondIdx === win.secondIdx) {
-            return pending
-        }
-        this._opQueue.supersedeStream('view')
-        let settle!: (value: boolean) => void
-        const done = new Promise<boolean>((resolve) => {
-            let settled = false
-            settle = (value: boolean) => {
-                if (!settled) {
-                    settled = true
-                    resolve(value)
-                }
-            }
-        })
-        const failures: number[] = []
-        const slide = {
-            firstIdx: win.firstIdx,
-            secondIdx: win.secondIdx,
-            done,
-            failures,
-            invalidated: false,
-            listeners: new Set<() => void>(),
-            settled: false,
-            superseded: false,
-        }
-        const notify = () => {
-            for (const listener of [...slide.listeners]) {
-                listener()
-            }
-        }
-        // A superseding slide means a newer target took over; that is not a failure of the
-        // window (the newer op establishes it), so callers get success.
-        const settleSuperseded = () => {
-            slide.superseded = true
-            settle(true)
-        }
-        const ops = this._buildSlideOps(win, 'view', settleSuperseded, failures)
-        // The first op is the invalidate. Once it has run, what the cache reports covered is this
-        // window's data, which is what lets a read wait on coverage rather than on the whole slide.
-        const invalidate = ops[0]
-        ops[0] = {
-            ...invalidate,
-            run: async (signal) => {
-                await invalidate.run(signal)
-                slide.invalidated = true
-                notify()
-            },
-        }
-        for (const op of ops) {
-            this._opQueue.enqueue(op)
-        }
-        // Completion marker: runs after the last load op and reports the outcome.
-        this._opQueue.enqueue({
-            kind: 'load',
-            stream: 'view',
-            settleSuperseded,
-            run: async () => {
-                settle(!failures.length)
-            },
-        })
-        this._pendingSlide = slide
-        void done.finally(() => {
-            slide.settled = true
-            if (this._pendingSlide === slide) {
-                this._pendingSlide = null
-            }
-            notify()
-        })
-        return slide
-    }
-
-    /**
-     * Resolve once `range` is in the cache for `slide`'s window, or once the slide has settled,
-     * whichever comes first. The part of a block holding the range is enough; the rest of the
-     * window is not waited for.
-     * @param slide - The slide that puts the range's window in place.
-     * @param range - The range to wait for, in recording time.
-     */
-    protected async _awaitSlideCoverage (slide: NonNullable<GenericSignalReader['_pendingSlide']>, range: number[]) {
-        while (!slide.settled) {
-            if (slide.invalidated && await this._isRangeCached(range)) {
-                return
-            }
-            if (slide.settled) {
-                // Settled while the coverage test awaited; its notification has already gone out.
-                return
-            }
-            await new Promise<void>((resolve) => {
-                const listener = () => {
-                    slide.listeners.delete(listener)
-                    resolve()
-                }
-                slide.listeners.add(listener)
-            })
-        }
-    }
-
-    /**
-     * Whether the cache holds `range` (recording time) whole; a range running past the end of the
-     * recording counts as held when the cache reaches the end.
-     * @param range - The range to test.
-     */
-    protected async _isRangeCached (range: number[]) {
-        const [start, end] = await this._cachedRecordingRange()
-        if (start === NUMERIC_ERROR_VALUE || end === NUMERIC_ERROR_VALUE || end <= start) {
-            return false
-        }
-        return range[0] >= start && (range[1] <= end || end >= this._totalRecordingLength)
-    }
-
-    /**
-     * Compute one derivation's samples from already-decoded source signals.
-     *
-     * Dispatches on `slot.operation`:
-     * - `'linear'`: weighted sum of `active` minus the weighted mean of `reference`, sample by sample.
-     *   Matches the inline weighted-combination math that `MontageProcessor` already runs for
-     *   `MontageChannel.active` / `.reference` — declaring the same combination at setup level
-     *   buys cascade-reach and trend-reach for free.
-     * - `'magnitude'`: pointwise `sqrt(Σᵢ (activeᵢ × weightᵢ)²)`. `reference` is unused.
-     *
-     * All inputs must share the slot's sampling rate (which is itself inferred from the first
-     * active input's rate, or supplied explicitly on the derivation). The output buffer matches
-     * the length of `sourceSignals[input].data` for whichever input is referenced — caller is
-     * responsible for that being consistent across the active set.
-     */
-    protected _materialiseDerivation (
-        slot: BiosignalCacheDerivationSlot,
-        sourceSignals: SignalCachePart["signals"],
-    ): Float32Array {
-        const toEntries = (active: number | DerivedChannelProperties): Array<[number, number]> => {
-            // Normalise to a list of `[index, weight]` tuples, defaulting weight to 1.
-            if (typeof active === 'number') {
-                return [[active, 1]]
-            }
-            return active.map(entry =>
-                Array.isArray(entry)
-                    ? [entry[0], (entry[1] as number | undefined) ?? 1]
-                    : [entry, 1]
-            )
-        }
-        const actives = toEntries(slot.active)
-        if (!actives.length) {
-            return new Float32Array(0)
-        }
-        const firstSrc = sourceSignals[actives[0][0]]?.data
-        if (!firstSrc) {
-            return new Float32Array(0)
-        }
-        const length = firstSrc.length
-        const out = new Float32Array(length)
-        if (slot.operation === 'magnitude') {
-            for (let i = 0; i < length; i++) {
-                let sumSq = 0
-                for (const [idx, weight] of actives) {
-                    const v = (sourceSignals[idx]?.data[i] ?? 0)*weight
-                    sumSq += v*v
-                }
-                out[i] = Math.sqrt(sumSq)
-            }
-            return out
-        }
-        // Default: linear (active − reference), matching the inline derivation in MontageProcessor.
-        const refs = toEntries(slot.reference)
-        // The reference is the weighted mean of its signals.
-        const refWeightSum = refs.reduce((sum, [, weight]) => sum + weight, 0)
-        for (let i = 0; i < length; i++) {
-            let act = 0
-            for (const [idx, weight] of actives) {
-                act += (sourceSignals[idx]?.data[i] ?? 0)*weight
-            }
-            if (actives.length > 1) {
-                act /= actives.length
-            }
-            let ref = 0
-            for (const [idx, weight] of refs) {
-                ref += (sourceSignals[idx]?.data[i] ?? 0)*weight
-            }
-            if (refWeightSum) {
-                ref /= refWeightSum
-            }
-            out[i] = act - ref
-        }
-        return out
-    }
-
     async setSignalPolarityInverted (inverted: boolean, ...indices: number[]) {
         if (!this._header) {
             Log.error(`Cannot set signal polarity before the recording header has been set up.`, SCOPE)
@@ -2094,6 +2103,10 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         }
         this._derivationSlots = derivationSlots
         return this._fallbackCache
+    }
+
+    setUpdateCallback (callback: ((update: { [prop: string]: unknown }) => void) | null) {
+        this._updateCallback = callback
     }
 
     async setupMutex (
@@ -2162,9 +2175,5 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         // Mutex is fully set up.
         this._isMutexReady = true
         return this._mutex.propertiesForCoupling
-    }
-
-    setUpdateCallback (callback: ((update: { [prop: string]: unknown }) => void) | null) {
-        this._updateCallback = callback
     }
 }

@@ -50,8 +50,6 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         lowpass: 0,
         notch: 0,
     } as BiosignalFilters
-    protected _settings: CommonBiosignalSettings
-    protected _setup = null as BiosignalSetup | null
     /**
      * Outbound message sender. In a real worker this is the global `postMessage`, which routes
      * straight to the parent thread. When the processor is constructed inside a worker substitute
@@ -59,6 +57,8 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
      * and cache-status messages reach the service the same way as commission replies.
      */
     protected _postMessage: (message: any) => void
+    protected _settings: CommonBiosignalSettings
+    protected _setup = null as BiosignalSetup | null
 
     constructor (
         settings: CommonBiosignalSettings,
@@ -94,23 +94,6 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     }
     set settings (value: CommonBiosignalSettings) {
         this._settings = value
-    }
-
-    /**
-     * View-anchored empty part: the montage's honest answer when the requested range is not
-     * (consistently) readable — outside the resident window, or the input snapshot could not be
-     * validated. Channel count and sampling rates match a real part so consumers can render a
-     * loading state without special-casing.
-     */
-    protected _emptyPartFor (start: number, end: number): SignalCachePart {
-        return {
-            start: start,
-            end: end,
-            signals: this._channels.map(chan => ({
-                data: new Float32Array(),
-                samplingRate: chan?.samplingRate || 0,
-            })),
-        }
     }
 
     /**
@@ -399,6 +382,23 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     }
 
     /**
+     * View-anchored empty part: the montage's honest answer when the requested range is not
+     * (consistently) readable — outside the resident window, or the input snapshot could not be
+     * validated. Channel count and sampling rates match a real part so consumers can render a
+     * loading state without special-casing.
+     */
+    protected _emptyPartFor (start: number, end: number): SignalCachePart {
+        return {
+            start: start,
+            end: end,
+            signals: this._channels.map(chan => ({
+                data: new Float32Array(),
+                samplingRate: chan?.samplingRate || 0,
+            })),
+        }
+    }
+
+    /**
      * Get montage signals for the given part.
      * @param start - Part start (in seconds, included).
      * @param end - Part end (in seconds, excluded).
@@ -579,20 +579,6 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         }
         return requestedSigs
     }
-    /**
-     * Map the derived channels in this montage to the signal channels of the given setup.
-     * @param config - Either string code of a default config or a config object.
-     */
-    mapChannels (config: ConfigMapChannels) {
-        // Check that we have a valid setup.
-        if (!this._setup) {
-            Log.error(`Cannot map channels for montage; missing an electrode setup!`, SCOPE)
-            return
-        }
-        // Reset channels for the new mapping.
-        const channelConfig = Object.assign({}, this._settings, config)
-        this._channels = mapMontageChannels(this._setup, channelConfig)
-    }
 
     /**
      * Remove all channels from this montage.
@@ -608,6 +594,21 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
      */
     async invalidateOutputCache (): Promise<void> {
         await this._cache?.invalidateOutputSignals()
+    }
+
+    /**
+     * Map the derived channels in this montage to the signal channels of the given setup.
+     * @param config - Either string code of a default config or a config object.
+     */
+    mapChannels (config: ConfigMapChannels) {
+        // Check that we have a valid setup.
+        if (!this._setup) {
+            Log.error(`Cannot map channels for montage; missing an electrode setup!`, SCOPE)
+            return
+        }
+        // Reset channels for the new mapping.
+        const channelConfig = Object.assign({}, this._settings, config)
+        this._channels = mapMontageChannels(this._setup, channelConfig)
     }
 
     /**
@@ -667,18 +668,6 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     }
 
     /**
-     * Set up montage channels.
-     * @param montage - Montage name.
-     * @param config - Montage configuration.
-     * @param setupChannels - Channel configuration of the montage setup.
-     */
-    setupChannels (montage: string, config: ConfigMapChannels, setupChannels: SetupChannel[]) {
-        this._setup = new GenericBiosignalSetup(montage) as BiosignalSetup
-        this._setup.channels = setupChannels
-        this.mapChannels(config)
-    }
-
-    /**
      * Set up a simple signal cache as the data source for this montage.
      * @param cache - The data cache to use.
      * @param dataDuration - Duration of actual signal data in seconds.
@@ -711,6 +700,18 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         this._fallbackCache = new BiosignalCache(dataDuration, cache)
         Log.debug(`Basic cache setup complete.`, SCOPE)
         return true
+    }
+
+    /**
+     * Set up montage channels.
+     * @param montage - Montage name.
+     * @param config - Montage configuration.
+     * @param setupChannels - Channel configuration of the montage setup.
+     */
+    setupChannels (montage: string, config: ConfigMapChannels, setupChannels: SetupChannel[]) {
+        this._setup = new GenericBiosignalSetup(montage) as BiosignalSetup
+        this._setup.channels = setupChannels
+        this.mapChannels(config)
     }
 
     /**

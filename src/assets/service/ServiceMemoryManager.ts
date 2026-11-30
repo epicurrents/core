@@ -22,8 +22,9 @@ import { Log } from 'scoped-event-log'
 const SCOPE = 'ServiceMemoryManager'
 
 export default class ServiceMemoryManager extends GenericService implements MemoryManager {
-    private static MASTER_LOCK_POS = 0
     private static BUFFER_START_POS = 1
+    private static MASTER_LOCK_POS = 0
+
     /**
      * The total memory buffer available to this application.
      */
@@ -87,14 +88,6 @@ export default class ServiceMemoryManager extends GenericService implements Memo
         return this._isAvailable
     }
 
-    get services () {
-        const services = [] as AssetService[]
-        for (const l of this._managed.values()) {
-            services.push(l.service)
-        }
-        return services
-    }
-
     get memoryUsed () {
         // All quantities here are in 32-bit float units (one slot = 4 bytes), matching
         // `bufferSize` and `service.memoryConsumption`. The previous implementation started
@@ -110,31 +103,12 @@ export default class ServiceMemoryManager extends GenericService implements Memo
         return totalUsed
     }
 
-    async handleMessage (message: WorkerResponse) {
-        const data = message?.data
-        if (!data) {
-            return false
+    get services () {
+        const services = [] as AssetService[]
+        for (const l of this._managed.values()) {
+            services.push(l.service)
         }
-        if (data.action === 'set-buffer') {
-            return true
-        }
-        const commission = this._getCommissionForMessage(message)
-        if (!commission) {
-            return false
-        }
-        if (data.action === 'release-and-rearrange') {
-            if (data.success) {
-                commission.resolve(data.result)
-            } else {
-                commission.reject(data.error)
-            }
-            return true
-        }
-        if (await super._handleWorkerCommission(message)) {
-            return true
-        }
-        Log.warn(`Message with action ${data.action} was not handled.`, SCOPE)
-        return false
+        return services
     }
 
     async allocate (amount: number, service: AssetService): Promise<AllocateMemoryResponse> {
@@ -232,6 +206,33 @@ export default class ServiceMemoryManager extends GenericService implements Memo
 
     getService (id: string) {
         return (this._managed.get(id)?.service || null)
+    }
+
+    async handleMessage (message: WorkerResponse) {
+        const data = message?.data
+        if (!data) {
+            return false
+        }
+        if (data.action === 'set-buffer') {
+            return true
+        }
+        const commission = this._getCommissionForMessage(message)
+        if (!commission) {
+            return false
+        }
+        if (data.action === 'release-and-rearrange') {
+            if (data.success) {
+                commission.resolve(data.result)
+            } else {
+                commission.reject(data.error)
+            }
+            return true
+        }
+        if (await super._handleWorkerCommission(message)) {
+            return true
+        }
+        Log.warn(`Message with action ${data.action} was not handled.`, SCOPE)
+        return false
     }
 
     async release (...services: (string | AssetService)[]): Promise<ReleaseAssetResponse> {

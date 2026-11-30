@@ -107,21 +107,6 @@ export default abstract class GenericStudyImporter extends GenericAsset implemen
         this._setPropertyValue('studyLoader', value)
     }
 
-    destroy () {
-        this._fileTypes.length = 0
-        this._matchPatterns.length = 0
-        this._memoryManager = null
-        this._modalities.length = 0
-        this._name = ''
-        this._studyLoader = null
-        this._workerOverrides.clear()
-        super.destroy()
-    }
-
-    getFileTypeWorker (): Worker | null {
-        return null
-    }
-
     /*async getMimeFromFile (file: File) {
         const header = new Uint8Array(await file.arrayBuffer()).subarray(0, 16)
         let headerText = ''
@@ -157,6 +142,21 @@ export default abstract class GenericStudyImporter extends GenericAsset implemen
             timeoutMs: Infinity,
         })
         return response.arrayBuffer()
+    }
+
+    destroy () {
+        this._fileTypes.length = 0
+        this._matchPatterns.length = 0
+        this._memoryManager = null
+        this._modalities.length = 0
+        this._name = ''
+        this._studyLoader = null
+        this._workerOverrides.clear()
+        super.destroy()
+    }
+
+    getFileTypeWorker (): Worker | null {
+        return null
     }
 
     async importFile (source: File | StudyContextFile): Promise<StudyContextFile|null> {

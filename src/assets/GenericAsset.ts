@@ -72,6 +72,8 @@ export default abstract class GenericAsset implements BaseAsset {
      * Core events emitted by this asset (not including property change events).
      */
     static readonly EVENTS = AssetEvents
+    private static USED_IDS = new Set<string>()
+
     /**
      * Create an identifier that is unique among the identifiers created with this method.
      * @returns Unique identifier as a string.
@@ -91,7 +93,7 @@ export default abstract class GenericAsset implements BaseAsset {
         GenericAsset.USED_IDS.add(errorId)
         return errorId
     }
-    private static USED_IDS = new Set<string>()
+
     protected _app: EpicurrentsApp | null = null
     protected _configSchema: null | ConfigSchema = null
     protected _errorReason = ''

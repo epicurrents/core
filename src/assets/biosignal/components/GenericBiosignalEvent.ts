@@ -86,13 +86,6 @@ let _mergedCodedEvents: CodedEventTable | null = null
 
 export default abstract class GenericBiosignalEvent extends GenericAnnotation implements BiosignalAnnotationEvent {
 
-    static PRIORITY = {
-        TECHNICAL:  100,
-        COMMENT:    200,
-        ACTIVATION: 300,
-        EVENT:      400,
-    }
-
     /**
      * The shared vocabulary, in the categories TECHNICAL, INTERVENTION, OBSERVATION and ENVIRONMENT, from
      * `src/assets/annotation/vocabulary/biosignal-events.json`. A modality's event class stacks its own categories on
@@ -103,6 +96,13 @@ export default abstract class GenericBiosignalEvent extends GenericAnnotation im
             _mergedCodedEvents = mergeCodedEvents(super.CODED_EVENTS, _CODED_EVENTS)
         }
         return _mergedCodedEvents
+    }
+
+    static PRIORITY = {
+        TECHNICAL:  100,
+        COMMENT:    200,
+        ACTIVATION: 300,
+        EVENT:      400,
     }
 
     /**
@@ -128,11 +128,11 @@ export default abstract class GenericBiosignalEvent extends GenericAnnotation im
     protected _background = false
     protected _channels = [] as (number | string)[]
     protected _class: BiosignalAnnotationEvent['class']
+    protected _color?: SettingsColor
     protected _duration: number
     protected _label: string
-    protected _start: number
-    protected _color?: SettingsColor
     protected _opacity?: number
+    protected _start: number
 
     constructor (
         // Required properties:

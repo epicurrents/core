@@ -31,6 +31,13 @@ export default abstract class GenericSignalWriter extends GenericSignalProcessor
         this._encoder = encoder
     }
 
+    get encoder (): FileEncoder {
+        return this._encoder
+    }
+    set encoder (value: FileEncoder) {
+        this._encoder = value
+    }
+
     async destroy () {
         await this.releaseCache()
         this._fileTypeHeader = null
@@ -39,13 +46,6 @@ export default abstract class GenericSignalWriter extends GenericSignalProcessor
         this._sourceDigitalSignals = null
         this._startTime = 0
         super.destroy()
-    }
-
-    get encoder (): FileEncoder {
-        return this._encoder
-    }
-    set encoder (value: FileEncoder) {
-        this._encoder = value
     }
 
     setBiosignalHeader (header: GenericBiosignalHeader): void {

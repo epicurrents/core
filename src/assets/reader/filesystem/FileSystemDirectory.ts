@@ -131,14 +131,16 @@ export default class FileSystemDirectory implements FileSystemItem {
         }
         return fsItem
     }
+
     /* Class properties */
     protected _directories: FileSystemDirectory[] = []
+    protected _file?: File
     protected _files: FileSystemFile[] = []
     protected _name: string
     protected _path: string
     protected _type = 'directory' as FileSystemItemType
-    protected _file?: File
     protected _url?: string
+
     /**
      * Create a new mixed filesystem item.
      * @param name - Name of this item on the file system.
@@ -155,6 +157,11 @@ export default class FileSystemDirectory implements FileSystemItem {
     set directories (value: FileSystemDirectory[]) {
         this._directories = value
     }
+
+    get file () {
+        return this._file
+    }
+
     get files () {
         return this._files
     }
@@ -176,9 +183,7 @@ export default class FileSystemDirectory implements FileSystemItem {
     get type () {
         return this._type
     }
-    get file () {
-        return this._file
-    }
+
     get url () {
         return this._url
     }

@@ -310,14 +310,6 @@ function zpk2sos (zpk: ZPK): Biquad[] {
  */
 export class FFT {
 
-    readonly size: number
-    /** cos(−2πk/N) for k = 0 … N/2−1. */
-    private readonly _cos: Float64Array
-    /** sin(−2πk/N) for k = 0 … N/2−1. */
-    private readonly _sin: Float64Array
-    /** Bit-reversal permutation table. */
-    private readonly _rev: Uint32Array
-
     /** Blackman window of length N. */
     static blackman (N: number): Float64Array {
         const w = new Float64Array(N)
@@ -342,6 +334,15 @@ export class FFT {
         for (let i = 0; i < N; i++) w[i] = 0.5 * (1 - Math.cos(c * i))
         return w
     }
+
+    /** cos(−2πk/N) for k = 0 … N/2−1. */
+    private readonly _cos: Float64Array
+    /** Bit-reversal permutation table. */
+    private readonly _rev: Uint32Array
+    /** sin(−2πk/N) for k = 0 … N/2−1. */
+    private readonly _sin: Float64Array
+
+    readonly size: number
 
     constructor (size: number) {
         if ((size & (size - 1)) !== 0 || size < 2) {

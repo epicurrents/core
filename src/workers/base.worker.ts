@@ -20,8 +20,10 @@ export abstract class BaseWorker {
     protected _actionMap = new Map<string, (message: WorkerMessage['data']) => Promise<boolean>>()
     /** Namespace within the global options. */
     protected _namespace = ''
+
     constructor () {
     }
+
     /**
      * Close the context this worker runs in, after the commission that asked for it has been
      * answered.
@@ -51,6 +53,19 @@ export abstract class BaseWorker {
         })
         return false
     }
+
+    /**
+     * Target for the 'set-buffer-range' commission — the holder of buffer-backed views that can
+     * reposition them after the memory manager has rearranged the shared buffer. Workers whose
+     * processor participates in managed shared memory override this to return that processor;
+     * the default `null` makes the commission fail with an explanatory error.
+     */
+    protected _getBufferRangeTarget (): {
+        setBufferRange (range?: number[], moves?: BufferRangeMove[]): boolean
+    } | null {
+        return null
+    }
+
     /**
      * Deliver a reply to whoever commissioned this worker.
      *
@@ -100,62 +115,17 @@ export abstract class BaseWorker {
     ): false | T {
         return validateCommissionProps(data, requiredProps, requiredSetup, this._postMessage.bind(this))
     }
+
     /**
-     * Target for the 'set-buffer-range' commission — the holder of buffer-backed views that can
-     * reposition them after the memory manager has rearranged the shared buffer. Workers whose
-     * processor participates in managed shared memory override this to return that processor;
-     * the default `null` makes the commission fail with an explanatory error.
+     * Extend the action map with provided actions and associated handlers.
+     * @param actions - Array of new actions and handlers as `[action, handler]`.
      */
-    protected _getBufferRangeTarget (): {
-        setBufferRange (range?: number[], moves?: BufferRangeMove[]): boolean
-    } | null {
-        return null
+    extendActionMap (actions: [string, (message: WorkerMessage['data']) => Promise<boolean>][]) {
+        for (const [newAction, newHandler] of actions) {
+            this._actionMap.set(newAction, newHandler)
+        }
     }
-    /**
-     * Generic handler for the memory manager's 'set-buffer-range' commission. Validates the
-     * payload and delegates to the target returned by {@link _getBufferRangeTarget}. Subclasses
-     * register this in their action map under 'set-buffer-range'.
-     * @param msgData - Data property from the message to the worker.
-     * @returns True if the reposition succeeded, false otherwise.
-     */
-    async setBufferRange (msgData: WorkerMessage['data']) {
-        const data = this._validate(
-            msgData as WorkerMessage['data'] & { range?: number[], moves?: BufferRangeMove[] },
-            {
-                range: 'Array?',
-                moves: 'Array?',
-            }
-        )
-        if (!data) {
-            return false
-        }
-        if (!data.range && !data.moves) {
-            return this._failure(msgData, `Commission 'set-buffer-range' must carry a range, moves, or both.`)
-        }
-        const target = this._getBufferRangeTarget()
-        if (!target) {
-            return this._failure(msgData, `Action 'set-buffer-range' is not supported by this worker.`)
-        }
-        if (target.setBufferRange(data.range, data.moves)) {
-            return this._success(msgData)
-        }
-        return this._failure(msgData, `Repositioning buffer views failed in the worker.`)
-    }
-    /**
-     * Clear this worker's network breakers so the next load is attempted afresh.
-     *
-     * Every service posts this to its worker after re-authentication, without a request number and
-     * without waiting for a reply, so every worker has to accept it: a worker that has no network
-     * of its own answers a commission nobody reads, and the service has nothing to act on either
-     * way. A worker that fetches through the resilient client overrides this; the default clears
-     * nothing.
-     * @param _msgData - Data property from the message to the worker.
-     */
-    // The no-op needs no await, but the signature is the action map's.
-    // eslint-disable-next-line @typescript-eslint/require-await
-    async resetNetwork (_msgData: WorkerMessage['data']) {
-        return true
-    }
+
     /**
      * Handle a commission message to the worker.
      * @param msgData - Data property from the message to the worker.
@@ -186,13 +156,51 @@ export abstract class BaseWorker {
             return this._failure(message.data, `Action '${action}' failed in the worker: ${reason}`)
         }
     }
+
     /**
-     * Extend the action map with provided actions and associated handlers.
-     * @param actions - Array of new actions and handlers as `[action, handler]`.
+     * Clear this worker's network breakers so the next load is attempted afresh.
+     *
+     * Every service posts this to its worker after re-authentication, without a request number and
+     * without waiting for a reply, so every worker has to accept it: a worker that has no network
+     * of its own answers a commission nobody reads, and the service has nothing to act on either
+     * way. A worker that fetches through the resilient client overrides this; the default clears
+     * nothing.
+     * @param _msgData - Data property from the message to the worker.
      */
-    extendActionMap (actions: [string, (message: WorkerMessage['data']) => Promise<boolean>][]) {
-        for (const [newAction, newHandler] of actions) {
-            this._actionMap.set(newAction, newHandler)
+    // The no-op needs no await, but the signature is the action map's.
+    // eslint-disable-next-line @typescript-eslint/require-await
+    async resetNetwork (_msgData: WorkerMessage['data']) {
+        return true
+    }
+
+    /**
+     * Generic handler for the memory manager's 'set-buffer-range' commission. Validates the
+     * payload and delegates to the target returned by {@link _getBufferRangeTarget}. Subclasses
+     * register this in their action map under 'set-buffer-range'.
+     * @param msgData - Data property from the message to the worker.
+     * @returns True if the reposition succeeded, false otherwise.
+     */
+    async setBufferRange (msgData: WorkerMessage['data']) {
+        const data = this._validate(
+            msgData as WorkerMessage['data'] & { range?: number[], moves?: BufferRangeMove[] },
+            {
+                range: 'Array?',
+                moves: 'Array?',
+            }
+        )
+        if (!data) {
+            return false
         }
+        if (!data.range && !data.moves) {
+            return this._failure(msgData, `Commission 'set-buffer-range' must carry a range, moves, or both.`)
+        }
+        const target = this._getBufferRangeTarget()
+        if (!target) {
+            return this._failure(msgData, `Action 'set-buffer-range' is not supported by this worker.`)
+        }
+        if (target.setBufferRange(data.range, data.moves)) {
+            return this._success(msgData)
+        }
+        return this._failure(msgData, `Repositioning buffer views failed in the worker.`)
     }
 }

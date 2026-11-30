@@ -43,12 +43,14 @@ export default class FileSystemFile implements FileSystemItem {
             url
         )
     }
+
     /* Class properties. */
+    protected _file?: File
     protected _name: string
     protected _path: string
     protected _type = 'file' as FileSystemItemType
-    protected _file?: File
     protected _url?: string
+
     /**
      * Create a new filesystem file from either a File or URL.
      * @param name - Name of this file on the file system.
@@ -76,6 +78,14 @@ export default class FileSystemFile implements FileSystemItem {
     get directories () {
         return []
     }
+
+    get file () {
+        return this._file
+    }
+    set file (value: File | undefined) {
+        this._file = value
+    }
+
     get files () {
         return []
     }
@@ -95,12 +105,6 @@ export default class FileSystemFile implements FileSystemItem {
         return this._type
     }
 
-    get file () {
-        return this._file
-    }
-    set file (value: File | undefined) {
-        this._file = value
-    }
     get url () {
         return this._url
     }

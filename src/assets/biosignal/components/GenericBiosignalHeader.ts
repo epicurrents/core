@@ -88,6 +88,14 @@ export default class GenericBiosignalHeader implements BiosignalHeaderRecord {
         return this._dataUnitSize
     }
 
+    get discontinuous () {
+        return this._discontinuous
+    }
+    set discontinuous (value: boolean) {
+        // This probably does not need a change event emitted.
+        this._discontinuous = value
+    }
+
     get events () {
         return this._events
     }
@@ -106,14 +114,6 @@ export default class GenericBiosignalHeader implements BiosignalHeaderRecord {
 
     get maxSamplingRate () {
         return this._maxSamplingRate
-    }
-
-    get discontinuous () {
-        return this._discontinuous
-    }
-    set discontinuous (value: boolean) {
-        // This probably does not need a change event emitted.
-        this._discontinuous = value
     }
 
     get patientId () {

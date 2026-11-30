@@ -18,6 +18,7 @@ export default class ServiceWorkerSubstitute implements WorkerSubstitute {
         event: string,
         callback: (message: Pick<WorkerMessage, 'data'>) => unknown
     }[]
+
     onerror = null
     onmessage = null as ((message: Pick<WorkerMessage, 'data'>) => unknown) | null
     onmessageerror = null
@@ -72,6 +73,25 @@ export default class ServiceWorkerSubstitute implements WorkerSubstitute {
         return validateCommissionProps(msgData, requiredProps, requiredSetup, this.returnMessage.bind(this))
     }
 
+    addEventListener <K extends keyof WorkerEventMap>(
+        type: K,
+        listener: (this: Worker, ev: WorkerEventMap[K]) => unknown,
+        _options?: boolean | AddEventListenerOptions | undefined
+    ) {
+        for (const existing of this._eventListeners) {
+            if (existing.event === type && existing.callback === listener) {
+                Log.debug(`Listener for event '${type}' already exists, not adding again.`, SCOPE)
+                return
+            }
+        }
+        Log.debug(`Adding a listener for event '${type}'.`, SCOPE)
+        this._eventListeners.push({
+            event: type,
+            // This is a bit ridiculous and should be typed better.
+            callback: listener as unknown as (message: Pick<WorkerMessage, 'data'>) => unknown
+        })
+    }
+
     dispatchEvent (_event: Event) {
         Log.warn(`dispatchEvent is not implemented in service worker substitute.`, SCOPE)
         return false
@@ -109,6 +129,21 @@ export default class ServiceWorkerSubstitute implements WorkerSubstitute {
         }
         Log.warn(`'${action}' is not implemented in service worker substitute.`, SCOPE)
         this.returnFailure(message, `Action '${action}' is not implemented.`)
+    }
+
+    removeEventListener <K extends keyof WorkerEventMap>(
+        type: K,
+        listener: (this: Worker, ev: WorkerEventMap[K]) => unknown,
+        _options?: boolean | EventListenerOptions | undefined
+    ) {
+        for (let i=0; i<this._eventListeners.length; i++) {
+            const existing = this._eventListeners[i]
+            if (existing.event === type && existing.callback === listener) {
+                Log.debug(`Removing a listener for event '${type}'.`, SCOPE)
+                this._eventListeners.splice(i, 1)
+                return
+            }
+        }
     }
 
     /**
@@ -160,48 +195,14 @@ export default class ServiceWorkerSubstitute implements WorkerSubstitute {
         })
     }
 
-    terminate () {
-        this.shutdown()
-    }
-
-    addEventListener <K extends keyof WorkerEventMap>(
-        type: K,
-        listener: (this: Worker, ev: WorkerEventMap[K]) => unknown,
-        _options?: boolean | AddEventListenerOptions | undefined
-    ) {
-        for (const existing of this._eventListeners) {
-            if (existing.event === type && existing.callback === listener) {
-                Log.debug(`Listener for event '${type}' already exists, not adding again.`, SCOPE)
-                return
-            }
-        }
-        Log.debug(`Adding a listener for event '${type}'.`, SCOPE)
-        this._eventListeners.push({
-            event: type,
-            // This is a bit ridiculous and should be typed better.
-            callback: listener as unknown as (message: Pick<WorkerMessage, 'data'>) => unknown
-        })
-    }
-
-    removeEventListener <K extends keyof WorkerEventMap>(
-        type: K,
-        listener: (this: Worker, ev: WorkerEventMap[K]) => unknown,
-        _options?: boolean | EventListenerOptions | undefined
-    ) {
-        for (let i=0; i<this._eventListeners.length; i++) {
-            const existing = this._eventListeners[i]
-            if (existing.event === type && existing.callback === listener) {
-                Log.debug(`Removing a listener for event '${type}'.`, SCOPE)
-                this._eventListeners.splice(i, 1)
-                return
-            }
-        }
-    }
-
     shutdown () {
         this._eventListeners.length = 0
         this.onerror = null
         this.onmessage = null
         this.onmessageerror = null
+    }
+
+    terminate () {
+        this.shutdown()
     }
 }

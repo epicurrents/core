@@ -77,6 +77,21 @@ class MainThreadCommissions extends MontageWorker {
     }
 
     /**
+     * Couple the montage to a cache served by a shared worker.
+     *
+     * Refused here. The commission carries a `MessagePort`, which exists to cross a thread
+     * boundary this side does not have; a substitute reads an existing cache through `setup-cache`.
+     * @param msgData - Data property from the commission.
+     */
+    // eslint-disable-next-line @typescript-eslint/require-await
+    override async setInputCache (msgData: WorkerMessage['data']) {
+        return this._failure(
+            msgData,
+            `A worker substitute cannot couple to a shared worker cache; use 'setup-cache'.`
+        )
+    }
+
+    /**
      * Take over a signal cache that already exists on the commissioning side.
      *
      * This is the half of the vocabulary only a substitute can serve: the commission carries a live
@@ -109,21 +124,6 @@ class MainThreadCommissions extends MontageWorker {
         }
         Log.debug(`Cache setup complete.`, SCOPE)
         return this._success(msgData)
-    }
-
-    /**
-     * Couple the montage to a cache served by a shared worker.
-     *
-     * Refused here. The commission carries a `MessagePort`, which exists to cross a thread
-     * boundary this side does not have; a substitute reads an existing cache through `setup-cache`.
-     * @param msgData - Data property from the commission.
-     */
-    // eslint-disable-next-line @typescript-eslint/require-await
-    override async setInputCache (msgData: WorkerMessage['data']) {
-        return this._failure(
-            msgData,
-            `A worker substitute cannot couple to a shared worker cache; use 'setup-cache'.`
-        )
     }
 
     /**

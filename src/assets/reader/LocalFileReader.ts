@@ -9,21 +9,6 @@ import { type FileReader } from '#root/src/types/reader'
 import MixedFileSystemItem from './filesystem/MixedFileSystemItem'
 
 export default class LocalFileReader implements FileReader {
-    /**
-     * Read all files from the dropped file system resource.
-     * @param event - Mouse drag-n-drop event.
-     * @return Promise with an object containing the direcotory structure and files, or undefined.
-     */
-    async readFilesFromSource (event: DragEvent) {
-        // First prevent the browser from opening the files.
-        event.stopPropagation()
-        event.preventDefault()
-        if (event.dataTransfer && event.dataTransfer.items) {
-            const fileTree = await this.readDirectoryItems('/', '', null, event.dataTransfer.items)
-            return fileTree
-        }
-        return undefined
-    }
     private readDirectoryItems = async (
         name: string,
         path: string,
@@ -81,6 +66,7 @@ export default class LocalFileReader implements FileReader {
         }
         return dir
     }
+
     private async readItems (reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
         try {
             return await new Promise((resolve, reject) => {
@@ -89,6 +75,22 @@ export default class LocalFileReader implements FileReader {
         } catch (error) {
             throw new Error((error as Error).message || (error as string))
         }
+    }
+
+    /**
+     * Read all files from the dropped file system resource.
+     * @param event - Mouse drag-n-drop event.
+     * @return Promise with an object containing the direcotory structure and files, or undefined.
+     */
+    async readFilesFromSource (event: DragEvent) {
+        // First prevent the browser from opening the files.
+        event.stopPropagation()
+        event.preventDefault()
+        if (event.dataTransfer && event.dataTransfer.items) {
+            const fileTree = await this.readDirectoryItems('/', '', null, event.dataTransfer.items)
+            return fileTree
+        }
+        return undefined
     }
 
 }

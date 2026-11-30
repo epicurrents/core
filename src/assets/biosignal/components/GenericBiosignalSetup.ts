@@ -19,11 +19,11 @@ import type { ConfigBiosignalSetup } from '#types/config'
 import { INDEX_NOT_ASSIGNED } from '#util'
 
 export default class GenericBiosignalSetup implements BiosignalSetup {
-    protected _label: string
-    protected _name: string
     protected _channels: SetupChannel[] = []
     protected _derivations: SetupDerivation[] = []
+    protected _label: string
     protected _missing: SetupChannel[] = []
+    protected _name: string
     protected _unmatched: SetupChannel[] = []
 
     constructor (name: string, channels?: BiosignalChannel[], config?: ConfigBiosignalSetup) {
@@ -33,6 +33,7 @@ export default class GenericBiosignalSetup implements BiosignalSetup {
             this.loadConfig(channels, config)
         }
     }
+
     // Getters and setters
     get channels () {
         return this._channels

@@ -39,13 +39,14 @@ const CONFIG_FILE_NAME = 'epicurrents_study_config.json'
 const SCOPE = 'GenericStudyLoader'
 
 export default class GenericStudyLoader implements StudyLoader {
-    protected _studyExporter: FileFormatExporter | null = null
-    protected _studyImporter: FileFormatImporter | null = null
     protected _memoryManager: MemoryManager | null = null
     protected _name: string
     protected _resources: DataResource[] = []
     protected _study: StudyContext | null = null
+    protected _studyExporter: FileFormatExporter | null = null
+    protected _studyImporter: FileFormatImporter | null = null
     protected _supportedModalities: string[]
+
     /**
      * Create a new study loader.
      * @param name - Name of the loader.
@@ -74,22 +75,6 @@ export default class GenericStudyLoader implements StudyLoader {
             this.registerMemoryManager(memoryManager)
         }
     }
-    /**
-     * Check if this loader can be used to load a study with the given configuration.
-     * @param config - Study configuration.
-     * @returns True/false.
-     */
-    protected _canLoadResource (config: ConfigStudyLoader): boolean {
-        if (config.loader && config.loader !== this._name) {
-            Log.error(`Current loader ${this._name} does not support protocol ${config.loader}.`, SCOPE)
-            return false
-        }
-        if (config.modality && !this.isSupportedModality(config.modality)) {
-            Log.error(`Current loader ${this._name} does not support modality ${config.modality}.`, SCOPE)
-            return false
-        }
-        return true
-    }
 
     get resourceModality () {
         // Override this in the child loader.
@@ -106,6 +91,23 @@ export default class GenericStudyLoader implements StudyLoader {
 
     get supportedModalities () {
         return this._supportedModalities
+    }
+
+    /**
+     * Check if this loader can be used to load a study with the given configuration.
+     * @param config - Study configuration.
+     * @returns True/false.
+     */
+    protected _canLoadResource (config: ConfigStudyLoader): boolean {
+        if (config.loader && config.loader !== this._name) {
+            Log.error(`Current loader ${this._name} does not support protocol ${config.loader}.`, SCOPE)
+            return false
+        }
+        if (config.modality && !this.isSupportedModality(config.modality)) {
+            Log.error(`Current loader ${this._name} does not support modality ${config.modality}.`, SCOPE)
+            return false
+        }
+        return true
     }
 
     createListedResource (_listing: StudyListing): DataResource | null {
@@ -416,22 +418,6 @@ export default class GenericStudyLoader implements StudyLoader {
         return study
     }
 
-    async useStudy (study: StudyContext): Promise<UseStudyResponse> {
-        for (const studyFile of study.files) {
-            // Once more check that all files have a URL.
-            if (!studyFile.url) {
-                if (studyFile.file) {
-                    studyFile.url = URL.createObjectURL(studyFile.file)
-                } else {
-                    continue
-                }
-            }
-        }
-        this._study = study
-        this._studyImporter?.registerStudy(this._study)
-        return this._resources.length
-    }
-
     registerMemoryManager (manager: MemoryManager) {
         this._memoryManager = manager
         if (this._studyImporter) {
@@ -449,5 +435,21 @@ export default class GenericStudyLoader implements StudyLoader {
         if (this._memoryManager) {
             reader.registerMemoryManager(this._memoryManager)
         }
+    }
+
+    async useStudy (study: StudyContext): Promise<UseStudyResponse> {
+        for (const studyFile of study.files) {
+            // Once more check that all files have a URL.
+            if (!studyFile.url) {
+                if (studyFile.file) {
+                    studyFile.url = URL.createObjectURL(studyFile.file)
+                } else {
+                    continue
+                }
+            }
+        }
+        this._study = study
+        this._studyImporter?.registerStudy(this._study)
+        return this._resources.length
     }
 }

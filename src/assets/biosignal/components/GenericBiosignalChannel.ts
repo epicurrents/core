@@ -90,7 +90,6 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
     static correctedChannelSuffix = '_orig'
 
     protected _averaged: boolean
-    protected _isOriginal: boolean | undefined
     protected _cursors = {
         horizontal: [] as BiosignalCursor[],
         vertical: [] as BiosignalCursor[],
@@ -103,6 +102,7 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
         lowpass: null,
         notch: null,
     } as BiosignalChannelFilters
+    protected _isOriginal: boolean | undefined
     protected _label: string
     protected _laterality: BiosignalLaterality
     protected _markers: BiosignalChannelMarker[] = []
@@ -118,6 +118,7 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
     protected _triggerPoints: number[] = []
     protected _triggerPosition: number = 0.5
     protected _triggerValue: number = 0
+    #triggerValueTimeout = 0
     protected _unit: string
     protected _visible: boolean
 
@@ -177,13 +178,6 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
         this._setPropertyValue('averaged', value)
     }
 
-    get isOriginal () {
-        return this._isOriginal
-    }
-    set isOriginal (value: boolean | undefined) {
-        this._setPropertyValue('isOriginal', value)
-    }
-
     get cursors () {
         return this._cursors
     }
@@ -234,6 +228,13 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
 
     get highpassFilter () {
         return this._filters.highpass
+    }
+
+    get isOriginal () {
+        return this._isOriginal
+    }
+    set isOriginal (value: boolean | undefined) {
+        this._setPropertyValue('isOriginal', value)
     }
 
     get label () {
@@ -339,7 +340,6 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
     get triggerValue () {
         return this._triggerValue
     }
-    #triggerValueTimeout = 0
     set triggerValue (value: number) {
         // Drag events are fired very rapidly, don't recalculate on every event.
         const RECALCULATION_TIMEOUT = 100

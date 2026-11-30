@@ -38,11 +38,13 @@ export default class WebDAVConnector extends GenericAsset implements FileSystemC
         /** Read and write mode. */
         ReadWrite: 'rw',
     } as Record<string, ConnectorMode>
+
     protected _authHeader = ''
     protected _client: WebDAVClient
     protected _mode: ConnectorMode
     protected _path: string = ''
     protected _source: string
+
     /**
      * Create a new WebDAV connector with the given properties.
      * @param name - Name of the connector.
@@ -69,6 +71,19 @@ export default class WebDAVConnector extends GenericAsset implements FileSystemC
         this._mode = options?.mode || WebDAVConnector.ConnectorMode.Read
     }
 
+    get authHeader () {
+        return this._authHeader
+    }
+    set authHeader (value: string) {
+        this._setPropertyValue('authHeader', value)
+    }
+    get mode () {
+        return this._mode
+    }
+    set mode (value: ConnectorMode) {
+        this._setPropertyValue('mode', value)
+    }
+
     get path () {
         return this._path
     }
@@ -89,7 +104,7 @@ export default class WebDAVConnector extends GenericAsset implements FileSystemC
     get type () {
         return 'filesystem' as const
     }
-    
+
     /**
      * Combine multiple URL parts into a single URL path.
      * @param parts - URL parts to combine.
@@ -164,19 +179,6 @@ export default class WebDAVConnector extends GenericAsset implements FileSystemC
             }
         }
         return fileSystemItem
-    }
-
-    get authHeader () {
-        return this._authHeader
-    }
-    set authHeader (value: string) {
-        this._setPropertyValue('authHeader', value)
-    }
-    get mode () {
-        return this._mode
-    }
-    set mode (value: ConnectorMode) {
-        this._setPropertyValue('mode', value)
     }
 
     async authenticate () {

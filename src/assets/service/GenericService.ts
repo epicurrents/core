@@ -38,7 +38,6 @@ const SCOPE = 'GenericService'
  * outside the main thread and return promises that are fulfilled once the task completes.
  */
 export default abstract class GenericService extends GenericAsset implements AssetService {
-    private _requestNumber: number = 1
     /** Watchers for worker actions (not yet fully implemented). */
     protected _actionWatchers = [] as ActionWatcher[]
     /** On-going worker commissions waiting to be resolved. */
@@ -47,10 +46,11 @@ export default abstract class GenericService extends GenericAsset implements Ass
     protected _isCacheSetup = false
     /** Has worker setup been complete. */
     protected _isWorkerSetup = false
-    /** Message port of a shared worker (as an alternative to a dedicated worker). */
-    protected _port: MessagePort | null = null
     protected _manager: MemoryManager | null
     protected _memoryRange: { start: number, end: number } | null = null
+    /** Message port of a shared worker (as an alternative to a dedicated worker). */
+    protected _port: MessagePort | null = null
+    private _requestNumber: number = 1
     /** Field paths changed since the settings snapshot queued for this tick was scheduled. */
     protected _settingsChanged = [] as string[]
     /** Is a settings snapshot already queued for the end of this tick. */
@@ -102,12 +102,7 @@ export default abstract class GenericService extends GenericAsset implements Ass
         }
         return this._memoryRange.start
     }
-    get memoryConsumption () {
-        if (!this._memoryRange) {
-            return 0
-        }
-        return this._memoryRange.end - this._memoryRange.start
-    }
+
     get initialSetup () {
         if (this._isWorkerSetup) {
             return Promise.resolve(true)
@@ -127,6 +122,14 @@ export default abstract class GenericService extends GenericAsset implements Ass
         }
         return true
     }
+
+    get memoryConsumption () {
+        if (!this._memoryRange) {
+            return 0
+        }
+        return this._memoryRange.end - this._memoryRange.start
+    }
+
     /**
      * The next unique request number.
      */
@@ -135,6 +138,29 @@ export default abstract class GenericService extends GenericAsset implements Ass
     }
     get port () {
         return this._port
+    }
+
+    /**
+     * Make `worker` the service's dedicated worker: register it with the log, reject every commission in flight when
+     * it fails, and relay settings to it. A service that starts its worker after construction calls this then.
+     * @param worker - The dedicated worker to attach.
+     */
+    protected _attachWorker (worker: Worker) {
+        this._worker = worker
+        Log.registerWorker(this._worker)
+        // Backstop against wedged sessions: a worker that throws an uncaught error, or receives a message it cannot
+        // deserialise, posts no commission reply, so every awaiting commission promise would stay pending forever.
+        // These handlers carry no request number, so the only safe response is to reject all in-flight commissions.
+        // Individual worker handlers still post their own success:false on caught errors; this covers the paths that
+        // cannot report a specific failure.
+        this._worker.onerror = (event) => {
+            const reason = (event instanceof ErrorEvent && event.message) ? event.message : 'unknown error'
+            this._rejectAllCommissions(`Worker error: ${reason}`)
+        }
+        this._worker.onmessageerror = () => {
+            this._rejectAllCommissions('Worker message could not be deserialised.')
+        }
+        this._watchSettings()
     }
 
     /**
@@ -235,29 +261,6 @@ export default abstract class GenericService extends GenericAsset implements Ass
     }
 
     /**
-     * Make `worker` the service's dedicated worker: register it with the log, reject every commission in flight when
-     * it fails, and relay settings to it. A service that starts its worker after construction calls this then.
-     * @param worker - The dedicated worker to attach.
-     */
-    protected _attachWorker (worker: Worker) {
-        this._worker = worker
-        Log.registerWorker(this._worker)
-        // Backstop against wedged sessions: a worker that throws an uncaught error, or receives a message it cannot
-        // deserialise, posts no commission reply, so every awaiting commission promise would stay pending forever.
-        // These handlers carry no request number, so the only safe response is to reject all in-flight commissions.
-        // Individual worker handlers still post their own success:false on caught errors; this covers the paths that
-        // cannot report a specific failure.
-        this._worker.onerror = (event) => {
-            const reason = (event instanceof ErrorEvent && event.message) ? event.message : 'unknown error'
-            this._rejectAllCommissions(`Worker error: ${reason}`)
-        }
-        this._worker.onmessageerror = () => {
-            this._rejectAllCommissions('Worker message could not be deserialised.')
-        }
-        this._watchSettings()
-    }
-
-    /**
      * Get the awaiting commission matching the given worker message.
      * @param message - Message containing a possible commission.
      * @returns WorkerCommission or undefined if no commission found.
@@ -271,18 +274,6 @@ export default abstract class GenericService extends GenericAsset implements Ass
         } else {
             return undefined
         }
-    }
-
-    /**
-     * Drop a settled commission's entry.
-     *
-     * Nothing else removes them, so without this the map keeps a resolve/reject closure pair for
-     * every commission the service ever sent — one or more per view scroll — for as long as the
-     * service lives.
-     * @param message - The response that settled the commission.
-     */
-    protected _releaseCommission (message: WorkerResponse) {
-        this._commissions.get(message?.data?.action)?.delete(message.data.rn || 0)
     }
 
     /**
@@ -367,28 +358,6 @@ export default abstract class GenericService extends GenericAsset implements Ass
     }
 
     /**
-     * Reject every in-flight commission and clear the map. A backstop for worker-level failures
-     * (an uncaught error or an undeserialisable message) that arrive without a request number, so
-     * the awaiting promises cannot be matched and settled individually. Without this they would
-     * never settle, wedging whatever awaits them.
-     * @param reason - Failure reason forwarded to each commission's reject handler.
-     */
-    protected _rejectAllCommissions (reason: string) {
-        let pending = 0
-        for (const commMap of this._commissions.values()) {
-            for (const commission of commMap.values()) {
-                pending++
-                commission.reject(reason)
-            }
-            commMap.clear()
-        }
-        this._commissions.clear()
-        if (pending) {
-            Log.error(`${reason}. Rejected ${pending} pending commission(s).`, SCOPE)
-        }
-    }
-
-    /**
      * Handle an update message from the worker. No matching commission is expected and thus no waiting promises
      * will be resolved with these checks.
      * @param message - An update message without a matching commission.
@@ -419,58 +388,6 @@ export default abstract class GenericService extends GenericAsset implements Ass
             return true
         }
         return false
-    }
-
-    /**
-     * Post the current settings snapshot to the worker, coalescing every change that arrived in the
-     * same tick into one message.
-     *
-     * The message carries the whole snapshot rather than the field that changed and its new value.
-     * A snapshot is convergent: a worker that misses an update — one attached after a change, or one
-     * still setting up — is corrected by the next message, where a stream of individual writes would
-     * leave it silently stale with nothing able to detect the drift. It is also the same payload
-     * `setup-worker` already sends, so a worker needs one way of reading settings rather than two.
-     *
-     * `changed` carries the field paths the snapshot is the result of, for a worker that reacts
-     * selectively; one that simply replaces its copy can ignore it.
-     */
-    protected _relaySettings () {
-        if (this._settingsRelayQueued) {
-            return
-        }
-        this._settingsRelayQueued = true
-        queueMicrotask(() => {
-            this._settingsRelayQueued = false
-            const changed = this._settingsChanged.splice(0)
-            const settings = window.__EPICURRENTS__?.RUNTIME?.SETTINGS._CLONABLE
-            if (!this._worker || !settings) {
-                return
-            }
-            this._worker.postMessage({ action: 'update-settings', changed, settings })
-        })
-    }
-
-    /**
-     * Start relaying settings changes to this service's worker.
-     *
-     * Subscribes to the application-scoped settings event, which every successful `setFieldValue`
-     * dispatches. A worker declares no interest in particular fields: the previous design had it ask
-     * for a list, which meant the same field names had to be maintained in the worker and in whatever
-     * read them, and a field added to one list and not the other went silently unrelayed.
-     */
-    protected _watchSettings () {
-        if (this._settingsRelayUnsubscribe) {
-            return
-        }
-        this._settingsRelayUnsubscribe = this._eventBus.addScopedEventListener(
-            ApplicationEvents.SETTING_CHANGED,
-            (event) => {
-                this._settingsChanged.push((event as PropertyChangeEvent<SettingsValue>).detail.property)
-                this._relaySettings()
-            },
-            this.id,
-            EventScopes.APPLICATION,
-        )
     }
 
     /**
@@ -527,6 +444,92 @@ export default abstract class GenericService extends GenericAsset implements Ass
         this._waiters.delete(action)
     }
 
+    /**
+     * Reject every in-flight commission and clear the map. A backstop for worker-level failures
+     * (an uncaught error or an undeserialisable message) that arrive without a request number, so
+     * the awaiting promises cannot be matched and settled individually. Without this they would
+     * never settle, wedging whatever awaits them.
+     * @param reason - Failure reason forwarded to each commission's reject handler.
+     */
+    protected _rejectAllCommissions (reason: string) {
+        let pending = 0
+        for (const commMap of this._commissions.values()) {
+            for (const commission of commMap.values()) {
+                pending++
+                commission.reject(reason)
+            }
+            commMap.clear()
+        }
+        this._commissions.clear()
+        if (pending) {
+            Log.error(`${reason}. Rejected ${pending} pending commission(s).`, SCOPE)
+        }
+    }
+
+    /**
+     * Post the current settings snapshot to the worker, coalescing every change that arrived in the
+     * same tick into one message.
+     *
+     * The message carries the whole snapshot rather than the field that changed and its new value.
+     * A snapshot is convergent: a worker that misses an update — one attached after a change, or one
+     * still setting up — is corrected by the next message, where a stream of individual writes would
+     * leave it silently stale with nothing able to detect the drift. It is also the same payload
+     * `setup-worker` already sends, so a worker needs one way of reading settings rather than two.
+     *
+     * `changed` carries the field paths the snapshot is the result of, for a worker that reacts
+     * selectively; one that simply replaces its copy can ignore it.
+     */
+    protected _relaySettings () {
+        if (this._settingsRelayQueued) {
+            return
+        }
+        this._settingsRelayQueued = true
+        queueMicrotask(() => {
+            this._settingsRelayQueued = false
+            const changed = this._settingsChanged.splice(0)
+            const settings = window.__EPICURRENTS__?.RUNTIME?.SETTINGS._CLONABLE
+            if (!this._worker || !settings) {
+                return
+            }
+            this._worker.postMessage({ action: 'update-settings', changed, settings })
+        })
+    }
+
+    /**
+     * Drop a settled commission's entry.
+     *
+     * Nothing else removes them, so without this the map keeps a resolve/reject closure pair for
+     * every commission the service ever sent — one or more per view scroll — for as long as the
+     * service lives.
+     * @param message - The response that settled the commission.
+     */
+    protected _releaseCommission (message: WorkerResponse) {
+        this._commissions.get(message?.data?.action)?.delete(message.data.rn || 0)
+    }
+
+    /**
+     * Start relaying settings changes to this service's worker.
+     *
+     * Subscribes to the application-scoped settings event, which every successful `setFieldValue`
+     * dispatches. A worker declares no interest in particular fields: the previous design had it ask
+     * for a list, which meant the same field names had to be maintained in the worker and in whatever
+     * read them, and a field added to one list and not the other went silently unrelayed.
+     */
+    protected _watchSettings () {
+        if (this._settingsRelayUnsubscribe) {
+            return
+        }
+        this._settingsRelayUnsubscribe = this._eventBus.addScopedEventListener(
+            ApplicationEvents.SETTING_CHANGED,
+            (event) => {
+                this._settingsChanged.push((event as PropertyChangeEvent<SettingsValue>).detail.property)
+                this._relaySettings()
+            },
+            this.id,
+            EventScopes.APPLICATION,
+        )
+    }
+
     addActionWatcher (action: string, handler: ActionWatcher['handler'], caller?: string) {
         for (const prev of this._actionWatchers) {
             if (prev.handler === handler) {
@@ -572,6 +575,16 @@ export default abstract class GenericService extends GenericAsset implements Ass
         super.destroy()
     }
 
+    async releaseSignalArrays () {
+        // Level 1 of the three-level cache lifecycle. Drops worker-side signal
+        // array views and cancels in-flight caching processes but preserves the
+        // mutex layout AND the SAB allocation, so a subsequent reactivation
+        // can rebind the same buffer cheaply. Independent of {@link unload}
+        // (Level 2), which additionally frees from the memory manager.
+        const commission = this._commissionWorker('release-signal-arrays')
+        await commission.promise
+    }
+
     removeActionWatcher (handler: ActionWatcher['handler']) {
         for (let i=0; i<this._actionWatchers.length; i++) {
             if (this._actionWatchers[i].handler === handler) {
@@ -580,6 +593,11 @@ export default abstract class GenericService extends GenericAsset implements Ass
             }
         }
     }
+
+    removeAllActionWatchers () {
+        this._actionWatchers.splice(0)
+    }
+
     removeAllActionWatchersFor (caller: string) {
         for (let i=0; i<this._actionWatchers.length; i++) {
             if (
@@ -590,9 +608,6 @@ export default abstract class GenericService extends GenericAsset implements Ass
                 i--
             }
         }
-    }
-    removeAllActionWatchers () {
-        this._actionWatchers.splice(0)
     }
 
     async requestMemory (amount: number): Promise<RequestMemoryResponse> {
@@ -745,16 +760,6 @@ export default abstract class GenericService extends GenericAsset implements Ass
             this._worker = null
             this.dispatchPropertyChangeEvent('isReady', this.isReady, prevState)
         }
-    }
-
-    async releaseSignalArrays () {
-        // Level 1 of the three-level cache lifecycle. Drops worker-side signal
-        // array views and cancels in-flight caching processes but preserves the
-        // mutex layout AND the SAB allocation, so a subsequent reactivation
-        // can rebind the same buffer cheaply. Independent of {@link unload}
-        // (Level 2), which additionally frees from the memory manager.
-        const commission = this._commissionWorker('release-signal-arrays')
-        await commission.promise
     }
 
     async unload (releaseFromManager = true) {

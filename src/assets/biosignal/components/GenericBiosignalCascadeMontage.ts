@@ -93,43 +93,6 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
     //                   METHODS                     //
     ///////////////////////////////////////////////////
 
-    getRowAtY (relYFromBottom: number): number {
-        const idx = Math.floor((1 - relYFromBottom) * this._rowCount)
-        if (idx < 0) {
-            return 0
-        }
-        if (idx >= this._rowCount) {
-            return this._rowCount - 1
-        }
-        return idx
-    }
-
-    getRowAtTime (time: number): number {
-        if (this.pageLength === null) {
-            return -1
-        }
-        const offset = time - this._recording.viewStart
-        if (offset < 0 || offset >= this._rowCount * this.pageLength) {
-            return -1
-        }
-        return Math.floor(offset / this.pageLength)
-    }
-
-    getRowTimeRange (rowIndex: number): [number, number] | null {
-        if (this.pageLength === null || rowIndex < 0 || rowIndex >= this._rowCount) {
-            return null
-        }
-        const start = this._recording.viewStart + rowIndex * this.pageLength
-        return [start, start + this.pageLength]
-    }
-
-    getTimeAtRowPosition (rowIndex: number, secondsWithinRow: number): number {
-        if (this.pageLength === null) {
-            return this._recording.viewStart
-        }
-        return this._recording.viewStart + rowIndex * this.pageLength + secondsWithinRow
-    }
-
     /**
      * Template-method hook: construct one row's `MontageChannel`. Modality wrappers must
      * implement this to wrap each row in their concrete `MontageChannel` subclass — downstream
@@ -154,45 +117,6 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
             return null
         }
         return match
-    }
-
-    // The base implementation forwards to `getAllSignals`, but that path is row-mode in the
-    // cascade — it always fetches `rowCount * pageLength` seconds regardless of the requested
-    // range. Override here so the analysis path (which calls `getChannelSignal`) gets exactly
-    // the user-selected range, with the cascade's own filters applied for consistency with what
-    // is drawn on screen.
-    async getChannelSignal (
-        _channel: number | string,
-        range: number[],
-        _config?: unknown,
-    ): Promise<SignalCacheResponse> {
-        if (!this.channels.length) {
-            return null
-        }
-        const sourceIdx = this.channels[0]?.active as number
-        if (typeof sourceIdx !== 'number') {
-            return null
-        }
-        const response = await this._recording.getAllRawSignals(
-            range,
-            { include: [sourceIdx] },
-        )
-        if (!response?.signals?.length) {
-            return null
-        }
-        const src = response.signals[0]
-        const f = this.filters
-        const filtered = (f.highpass || f.lowpass || f.notch)
-            ? filterSignal(src.data, src.samplingRate, f.highpass, f.lowpass, f.notch)
-            : src.data
-        return {
-            start: range[0],
-            end: range[1],
-            signals: [{
-                data: filtered,
-                samplingRate: src.samplingRate,
-            }],
-        }
     }
 
     // Reads the single source channel via the recording's raw-signal path over the full reach
@@ -250,6 +174,82 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
         }
     }
 
+    // The base implementation forwards to `getAllSignals`, but that path is row-mode in the
+    // cascade — it always fetches `rowCount * pageLength` seconds regardless of the requested
+    // range. Override here so the analysis path (which calls `getChannelSignal`) gets exactly
+    // the user-selected range, with the cascade's own filters applied for consistency with what
+    // is drawn on screen.
+    async getChannelSignal (
+        _channel: number | string,
+        range: number[],
+        _config?: unknown,
+    ): Promise<SignalCacheResponse> {
+        if (!this.channels.length) {
+            return null
+        }
+        const sourceIdx = this.channels[0]?.active as number
+        if (typeof sourceIdx !== 'number') {
+            return null
+        }
+        const response = await this._recording.getAllRawSignals(
+            range,
+            { include: [sourceIdx] },
+        )
+        if (!response?.signals?.length) {
+            return null
+        }
+        const src = response.signals[0]
+        const f = this.filters
+        const filtered = (f.highpass || f.lowpass || f.notch)
+            ? filterSignal(src.data, src.samplingRate, f.highpass, f.lowpass, f.notch)
+            : src.data
+        return {
+            start: range[0],
+            end: range[1],
+            signals: [{
+                data: filtered,
+                samplingRate: src.samplingRate,
+            }],
+        }
+    }
+
+    getRowAtTime (time: number): number {
+        if (this.pageLength === null) {
+            return -1
+        }
+        const offset = time - this._recording.viewStart
+        if (offset < 0 || offset >= this._rowCount * this.pageLength) {
+            return -1
+        }
+        return Math.floor(offset / this.pageLength)
+    }
+
+    getRowAtY (relYFromBottom: number): number {
+        const idx = Math.floor((1 - relYFromBottom) * this._rowCount)
+        if (idx < 0) {
+            return 0
+        }
+        if (idx >= this._rowCount) {
+            return this._rowCount - 1
+        }
+        return idx
+    }
+
+    getRowTimeRange (rowIndex: number): [number, number] | null {
+        if (this.pageLength === null || rowIndex < 0 || rowIndex >= this._rowCount) {
+            return null
+        }
+        const start = this._recording.viewStart + rowIndex * this.pageLength
+        return [start, start + this.pageLength]
+    }
+
+    getTimeAtRowPosition (rowIndex: number, secondsWithinRow: number): number {
+        if (this.pageLength === null) {
+            return this._recording.viewStart
+        }
+        return this._recording.viewStart + rowIndex * this.pageLength + secondsWithinRow
+    }
+
     mapChannels () {
         const src = this._resolveSourceChannel()
         if (!src) {
@@ -281,15 +281,8 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
         // No-op — see comment above.
     }
 
-    // No-op override. The cascade renders raw source bytes — no derivation, no filtering — and
-    // the base implementation's `_service.setFilters()` commission would fail because the worker
-    // was never set up. Filter values still land on `this._filters` / per-channel state via the
-    // inherited setters; we just don't propagate to a worker that isn't used.
-    // GOTCHA — Remove this override when the cascade worker is enabled. Otherwise filter
-    // changes will appear to stick on the montage object but never reach the pipeline, and
-    // rendered cascade rows will keep showing unfiltered raw source.
-    async updateFilters (): Promise<SetFiltersResponse> {
-        return { success: true, updated: false }
+    async setupServiceWithCache (_cache: SignalDataCache): Promise<SetupCacheResponse> {
+        return { success: true }
     }
 
     // No-op overrides. The cascade bypasses the montage worker, so it never commissions
@@ -303,7 +296,14 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
         return { success: true }
     }
 
-    async setupServiceWithCache (_cache: SignalDataCache): Promise<SetupCacheResponse> {
-        return { success: true }
+    // No-op override. The cascade renders raw source bytes — no derivation, no filtering — and
+    // the base implementation's `_service.setFilters()` commission would fail because the worker
+    // was never set up. Filter values still land on `this._filters` / per-channel state via the
+    // inherited setters; we just don't propagate to a worker that isn't used.
+    // GOTCHA — Remove this override when the cascade worker is enabled. Otherwise filter
+    // changes will appear to stick on the montage object but never reach the pipeline, and
+    // rendered cascade rows will keep showing unfiltered raw source.
+    async updateFilters (): Promise<SetFiltersResponse> {
+        return { success: true, updated: false }
     }
 }

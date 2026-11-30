@@ -42,8 +42,8 @@ export const DEFAULT_BREAKER_CONFIG: BreakerConfig = {
  */
 export class CircuitBreaker {
     protected _config: BreakerConfig
-    protected _cooldownMs: number
     protected _consecutive = 0
+    protected _cooldownMs: number
     protected _now: () => number
     protected _onTransition?: (state: BreakerState) => void
     protected _probing = false
@@ -102,26 +102,6 @@ export class CircuitBreaker {
     }
 
     /**
-     * Release the half-open probe slot without recording a verdict, for a request that was
-     * abandoned before the origin answered — a caller abort, typically. The origin is neither
-     * proven healthy nor proven unhealthy, so the state and cooldown are left as they were and the
-     * next caller gets to probe. Without this the abandoned probe holds the slot permanently.
-     */
-    releaseProbe () {
-        if (this._state === 'half-open') {
-            this._probing = false
-        }
-    }
-
-    /** Record a successful request: close the breaker and reset the cooldown. */
-    onSuccess () {
-        this._consecutive = 0
-        this._cooldownMs = this._config.cooldownInitialMs
-        this._probing = false
-        this._setState('closed')
-    }
-
-    /**
      * Record a failed request. `trip` is the outcome's breaker effect: `auth` opens the sticky auth
      * state immediately; `unavailable` counts toward the transient threshold (or, if it was the
      * half-open probe, re-opens with a longer cooldown); `null` has no effect.
@@ -156,6 +136,26 @@ export class CircuitBreaker {
             this._cooldownMs = this._config.cooldownInitialMs
             this._reopenAt = this._now() + this._cooldownMs
             this._setState('open-unavailable')
+        }
+    }
+
+    /** Record a successful request: close the breaker and reset the cooldown. */
+    onSuccess () {
+        this._consecutive = 0
+        this._cooldownMs = this._config.cooldownInitialMs
+        this._probing = false
+        this._setState('closed')
+    }
+
+    /**
+     * Release the half-open probe slot without recording a verdict, for a request that was
+     * abandoned before the origin answered — a caller abort, typically. The origin is neither
+     * proven healthy nor proven unhealthy, so the state and cooldown are left as they were and the
+     * next caller gets to probe. Without this the abandoned probe holds the slot permanently.
+     */
+    releaseProbe () {
+        if (this._state === 'half-open') {
+            this._probing = false
         }
     }
 

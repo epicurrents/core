@@ -45,8 +45,8 @@ export interface FetchOutcome {
  */
 export class NetworkError extends Error {
     readonly kind: FetchFailureKind
-    readonly status?: number
     readonly origin?: string
+    readonly status?: number
 
     constructor (kind: FetchFailureKind, message: string, opts?: { status?: number, origin?: string, cause?: unknown }) {
         super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined)

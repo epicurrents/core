@@ -149,13 +149,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     protected _dataDuration: number = 0
     protected _displayViewStart: number = 0
     protected _events: BiosignalAnnotationEvent[] = []
-    protected _filterChannelTypes = {} as { [type: string]: BiosignalFilterType[] }
-    protected _filters = {
-        bandreject: [],
-        highpass: 0,
-        lowpass: 0,
-        notch: 0,
-    } as BiosignalFilters
     /**
      * Recording-time end of the trusted-navigation span reported by the reader, or -1 when
      * navigation is unrestricted. On a discontinuous recording without a complete interruption
@@ -164,6 +157,13 @@ export default abstract class GenericBiosignalResource extends GenericResource i
      * when the signal cache is set up, before anything can be read, and -1 until then.
      */
     protected _exploredEnd = -1
+    protected _filterChannelTypes = {} as { [type: string]: BiosignalFilterType[] }
+    protected _filters = {
+        bandreject: [],
+        highpass: 0,
+        lowpass: 0,
+        notch: 0,
+    } as BiosignalFilters
     protected _interruptions: SignalInterruptionMap = new Map<number, number>()
     /** Indices of the source signals that are read with their samples negated. */
     protected _invertedSignals = new Set<number>()
@@ -177,7 +177,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     protected _loaded = false
     protected _memoryManager: MemoryManager | null = null
     protected _montages: BiosignalMontage[] = []
-    protected _trends: Map<string, BiosignalTrend> = new Map()
     protected _mutexProps: MutexExportProperties | null = null
     protected _recordMontage: BiosignalMontage | null = null
     protected _sampleCount: number | null = null
@@ -187,13 +186,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     protected _setup: BiosignalSetup | null = null
     protected _signalCacheStatus: number[] = [0, 0]
     protected _startTime: Date | null = null
-    /**
-     * Complete interruption table from trusted external metadata, or null when only discovered
-     * interruptions exist. Stored so the activation flow can forward it to the reader after
-     * worker study setup (format readers may clear the discovered table during setup probes);
-     * marks the table complete, which lifts the explored-span navigation restriction.
-     */
-    protected _trustedInterruptions: SignalInterruptionMap | null = null
     protected _subject: {
         age?: number
         gender?: string
@@ -203,6 +195,14 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     protected _timebase = 0
     protected _timebaseUnit = ''
     protected _totalDuration: number = 0
+    protected _trends: Map<string, BiosignalTrend> = new Map()
+    /**
+     * Complete interruption table from trusted external metadata, or null when only discovered
+     * interruptions exist. Stored so the activation flow can forward it to the reader after
+     * worker study setup (format readers may clear the discovered table during setup probes);
+     * marks the table complete, which lifts the explored-span navigation restriction.
+     */
+    protected _trustedInterruptions: SignalInterruptionMap | null = null
     protected _url: string = ''
     protected _videos: VideoAttachment[] = []
     protected _viewStart: number = 0
@@ -283,21 +283,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         this._setPropertyValue('dataDuration', value)
     }
 
-    get exploredEnd () {
-        return this._exploredEnd
-    }
-    set exploredEnd (value: number) {
-        // A complete trusted table places every position, whatever the reader has explored so far.
-        if (this._trustedInterruptions) {
-            value = -1
-        }
-        this._setPropertyValue('exploredEnd', value)
-        // A view start set while the limit was higher or not yet known is held to it as well.
-        if (value >= 0 && this._viewStart > value) {
-            this.viewStart = value
-        }
-    }
-
     get displayViewStart () {
         return this._displayViewStart
     }
@@ -319,6 +304,21 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         this._setPropertyValue('events', value)
     }
 
+    get exploredEnd () {
+        return this._exploredEnd
+    }
+    set exploredEnd (value: number) {
+        // A complete trusted table places every position, whatever the reader has explored so far.
+        if (this._trustedInterruptions) {
+            value = -1
+        }
+        this._setPropertyValue('exploredEnd', value)
+        // A view start set while the limit was higher or not yet known is held to it as well.
+        if (value >= 0 && this._viewStart > value) {
+            this.viewStart = value
+        }
+    }
+
     get filterChannelTypes () {
         return this._filterChannelTypes
     }
@@ -334,10 +334,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
 
     get hasVideo () {
         return this._videos.length > 0
-    }
-
-    get invertedSignals () {
-        return this._invertedSignals
     }
 
     get interruptions (): SignalInterruption[] {
@@ -360,6 +356,22 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             montage.setInterruptions(this._interruptions)
         }
         this.dispatchPropertyChangeEvent('interruptions', this.interruptions, prevState)
+    }
+
+    get invertedSignals () {
+        return this._invertedSignals
+    }
+
+    get mainViewLength (): number | null {
+        // Recording-level page length for the user's regular view, in seconds. The active
+        // montage may route `timebase` to its own `pageLength` (cascade does), so this getter
+        // bypasses the routing and returns the underlying value. Falls back to null when the
+        // recording's saved unit is calibrated (cm/sec) — callers should then use a settings
+        // default since cm/sec → seconds depends on viewport geometry.
+        if (this._timebaseUnit === 'secPerPage' && this._timebase > 0) {
+            return this._timebase
+        }
+        return null
     }
 
     get maxSampleCount () {
@@ -466,18 +478,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         this._setPropertyValue('startTime', value)
     }
 
-    get mainViewLength (): number | null {
-        // Recording-level page length for the user's regular view, in seconds. The active
-        // montage may route `timebase` to its own `pageLength` (cascade does), so this getter
-        // bypasses the routing and returns the underlying value. Falls back to null when the
-        // recording's saved unit is calibrated (cm/sec) — callers should then use a settings
-        // default since cm/sec → seconds depends on viewport geometry.
-        if (this._timebaseUnit === 'secPerPage' && this._timebase > 0) {
-            return this._timebase
-        }
-        return null
-    }
-
     get subject () {
         return this._subject
     }
@@ -535,6 +535,10 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         this._setPropertyValue('totalDuration', value)
     }
 
+    get trends (): { [name: string]: BiosignalTrend } {
+        return Object.fromEntries(this._trends)
+    }
+
     get url () {
         return this._url
     }
@@ -589,39 +593,23 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     }
 
     /**
-     * Relay property changes from the given source `channels` up to this resource's `channels`
-     * property, so that a listener watching the resource sees a raw-mode channel edit.
-     * {@link GenericBiosignalMontage} installs an equivalent relay on its own channels in its
-     * `channels` setter.
-     *
-     * Subclasses call this for the channels they push into `_channels`, passing only the channels
-     * they just created; relaying the same channel twice would double every event.
+     * Template-method hook for {@link addCascadeMontage}. `GenericBiosignalCascadeMontage` is
+     * abstract — its `_createChannel` requires a modality-specific implementation — so the base
+     * resource cannot construct a concrete cascade instance directly. Modality subclasses
+     * override this hook to return their own concrete cascade class. Calling
+     * `addCascadeMontage` on a resource that hasn't overridden the hook throws.
      */
-    protected _relaySourceChannelChanges (channels: SourceChannel[]) {
-        for (const chan of channels) {
-            chan.addEventListener(/^property-change:/, () => {
-                this.dispatchPropertyChangeEvent('channels', this._channels, this._channels)
-            }, this._id)
-        }
-    }
-
-    /**
-     * Unload, which gives the buffers back, and then let the service go as well: after a failure its worker is in a
-     * state nothing here can vouch for, so the retry's `_load` creates a new one. The shutdown is not awaited, since
-     * it waits on an answer from a worker that may be the thing that failed.
-     */
-    protected async _releaseFailedLoad (): Promise<void> {
-        await super._releaseFailedLoad()
-        const service = this._service
-        this._cacheProps = null
-        this._mutexProps = null
-        if (!service) {
-            return
-        }
-        this._service = null
-        Promise.resolve(service.destroy()).catch((e: unknown) => {
-            Log.warn(`Shutting down the service of ${this.name} after a failed load failed: ${String(e)}`, SCOPE)
-        })
+    protected _constructCascadeMontage (
+        _name: string,
+        _setup: BiosignalSetup,
+        _sourceLabel: string,
+        _rowCount: number,
+        _pageLength: number,
+        _config?: { label: string },
+    ): BiosignalMontage {
+        throw new Error(
+            `${this.constructor.name} must override _constructCascadeMontage to support cascade montages.`,
+        )
     }
 
     /**
@@ -660,6 +648,61 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     }
 
     /**
+     * Project `_derivationCacheSlots()` to the worker-message-friendly shape
+     * (`BiosignalCacheDerivationSlot[]`). The `SetupDerivation` reference itself is dropped (it
+     * carries display-state with no serialiser); the slot fields the materialisation pipeline
+     * actually needs — sizing, op, inputs, options — cross the boundary verbatim.
+     */
+    protected _derivationCacheSlotsForCommission (): BiosignalCacheDerivationSlot[] {
+        return this._derivationCacheSlots().map(s => ({
+            active: s.derivation.active,
+            label: s.derivation.label,
+            name: s.derivation.name,
+            operation: s.derivation.operation ?? 'linear',
+            options: s.derivation.options,
+            reference: s.derivation.reference,
+            sampleCount: s.sampleCount,
+            samplingRate: s.samplingRate,
+        }))
+    }
+
+    /**
+     * Relay property changes from the given source `channels` up to this resource's `channels`
+     * property, so that a listener watching the resource sees a raw-mode channel edit.
+     * {@link GenericBiosignalMontage} installs an equivalent relay on its own channels in its
+     * `channels` setter.
+     *
+     * Subclasses call this for the channels they push into `_channels`, passing only the channels
+     * they just created; relaying the same channel twice would double every event.
+     */
+    protected _relaySourceChannelChanges (channels: SourceChannel[]) {
+        for (const chan of channels) {
+            chan.addEventListener(/^property-change:/, () => {
+                this.dispatchPropertyChangeEvent('channels', this._channels, this._channels)
+            }, this._id)
+        }
+    }
+
+    /**
+     * Unload, which gives the buffers back, and then let the service go as well: after a failure its worker is in a
+     * state nothing here can vouch for, so the retry's `_load` creates a new one. The shutdown is not awaited, since
+     * it waits on an answer from a worker that may be the thing that failed.
+     */
+    protected async _releaseFailedLoad (): Promise<void> {
+        await super._releaseFailedLoad()
+        const service = this._service
+        this._cacheProps = null
+        this._mutexProps = null
+        if (!service) {
+            return
+        }
+        this._service = null
+        Promise.resolve(service.destroy()).catch((e: unknown) => {
+            Log.warn(`Shutting down the service of ${this.name} after a failed load failed: ${String(e)}`, SCOPE)
+        })
+    }
+
+    /**
      * Look up a derivation's effective sampling rate from its first active input. Treats `active`
      * as either a bare index, an `[index, weight]` pair, or a list of either. Returns 0 when no
      * usable input is found — callers should treat that as "drop this derivation from sizing".
@@ -683,45 +726,50 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return this._channels[idx]?.samplingRate ?? 0
     }
 
-    /**
-     * Template-method hook for {@link addCascadeMontage}. `GenericBiosignalCascadeMontage` is
-     * abstract — its `_createChannel` requires a modality-specific implementation — so the base
-     * resource cannot construct a concrete cascade instance directly. Modality subclasses
-     * override this hook to return their own concrete cascade class. Calling
-     * `addCascadeMontage` on a resource that hasn't overridden the hook throws.
-     */
-    protected _constructCascadeMontage (
-        _name: string,
-        _setup: BiosignalSetup,
-        _sourceLabel: string,
-        _rowCount: number,
-        _pageLength: number,
-        _config?: { label: string },
-    ): BiosignalMontage {
-        throw new Error(
-            `${this.constructor.name} must override _constructCascadeMontage to support cascade montages.`,
-        )
-    }
-
     // ///////////////////////////////////////////// //
     //                   METHODS                     //
     // ///////////////////////////////////////////// //
+
+    async addCascadeMontage (
+        name: string,
+        label: string,
+        setup: BiosignalSetup,
+        sourceLabel: string,
+        rowCount: number,
+        pageLength: number,
+    ): Promise<BiosignalMontage | null> {
+        let montage = this._montages.find(m => m.name === name) || null
+        if (this._mutexProps && this._service?.bufferRangeStart === INDEX_NOT_ASSIGNED) {
+            Log.error(`Cannot add a cascade montage before buffer has been initialized.`, SCOPE)
+            return null
+        }
+        if (montage) {
+            Log.debug(`Montage '${name}' already exists.`, SCOPE)
+        } else {
+            montage = this._constructCascadeMontage(
+                name, setup, sourceLabel, rowCount, pageLength, { label }
+            )
+            montage.mapChannels()
+            if (!montage.channels.length) {
+                // _resolveSourceChannel on the cascade base logs the underlying reason.
+                return null
+            }
+            // Cascade montages deliberately skip the worker-setup dance (setup-worker /
+            // setup-cache / set-interruptions). Every row reads from the same source channel
+            // with no derivation, so the cascade's `getAllSignals` override fetches the raw
+            // source directly via the recording's `getAllRawSignals` path and slices it on the
+            // main thread. The MontageService still exists on the montage but its worker stays
+            // idle.
+            this._setPropertyValue('montages', [...this._montages, montage])
+        }
+        return montage
+    }
 
     addCursors (...cursors: BiosignalCursor[]) {
         const newCursors = [...this._cursors, ...cursors]
         this._setPropertyValue('cursors', newCursors, {
             callback: () => newCursors,
         })
-    }
-
-    lockAnnotations () {
-        for (const event of this._events) {
-            event.locked = true
-        }
-        for (const label of this._labels) {
-            label.locked = true
-        }
-        this.annotationsLocked = true
     }
 
     addEvents (...items: BiosignalAnnotationEvent[]): void
@@ -825,45 +873,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         Log.warn(`addLabelsFromTemplates was not overridden in child class.`, SCOPE)
     }
 
-    get trends (): { [name: string]: BiosignalTrend } {
-        return Object.fromEntries(this._trends)
-    }
-
-    async addCascadeMontage (
-        name: string,
-        label: string,
-        setup: BiosignalSetup,
-        sourceLabel: string,
-        rowCount: number,
-        pageLength: number,
-    ): Promise<BiosignalMontage | null> {
-        let montage = this._montages.find(m => m.name === name) || null
-        if (this._mutexProps && this._service?.bufferRangeStart === INDEX_NOT_ASSIGNED) {
-            Log.error(`Cannot add a cascade montage before buffer has been initialized.`, SCOPE)
-            return null
-        }
-        if (montage) {
-            Log.debug(`Montage '${name}' already exists.`, SCOPE)
-        } else {
-            montage = this._constructCascadeMontage(
-                name, setup, sourceLabel, rowCount, pageLength, { label }
-            )
-            montage.mapChannels()
-            if (!montage.channels.length) {
-                // _resolveSourceChannel on the cascade base logs the underlying reason.
-                return null
-            }
-            // Cascade montages deliberately skip the worker-setup dance (setup-worker /
-            // setup-cache / set-interruptions). Every row reads from the same source channel
-            // with no derivation, so the cascade's `getAllSignals` override fetches the raw
-            // source directly via the recording's `getAllRawSignals` path and slices it on the
-            // main thread. The MontageService still exists on the montage but its worker stays
-            // idle.
-            this._setPropertyValue('montages', [...this._montages, montage])
-        }
-        return montage
-    }
-
     addTrend (trend: BiosignalTrend): boolean {
         if (this._trends.has(trend.name)) {
             Log.error(`A trend named '${trend.name}' is already registered on this recording.`, SCOPE)
@@ -949,6 +958,16 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         super.destroy()
     }
 
+    async ensureViewCached (range: number[]): Promise<boolean> {
+        const request = await this.requestSignals(range)
+        const terminal = request.status === 'pending' || request.status === 'partial'
+                         ? await request.ready
+                         : request
+        // A superseded request means a newer view request took over establishing coverage;
+        // that is not a failure of this range's caching.
+        return terminal.status === 'ready' || terminal.status === 'superseded'
+    }
+
     getAbsoluteTimeAt (time: number) {
         if (!this.startTime) {
             // The recording has no start time information, just return relative time.
@@ -985,30 +1004,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         }
     }
 
-    getAllSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalCacheResponse | null> {
-        if (!this._activeMontage) {
-            return this.getAllRawSignals(range, config)
-        }
-        return this._activeMontage.getAllSignals(range, config)
-    }
-
-    async requestSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalRequest> {
-        if (!this._service) {
-            return { status: 'error', reason: 'The resource has no signal data service.' }
-        }
-        return this._service.requestSignals(range, config)
-    }
-
-    async ensureViewCached (range: number[]): Promise<boolean> {
-        const request = await this.requestSignals(range)
-        const terminal = request.status === 'pending' || request.status === 'partial'
-                         ? await request.ready
-                         : request
-        // A superseded request means a newer view request took over establishing coverage;
-        // that is not a failure of this range's caching.
-        return terminal.status === 'ready' || terminal.status === 'superseded'
-    }
-
     async getAllRawSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalCacheResponse | null> {
         // First check if we have the requested signals cached.
         const responseSigs = [] as SignalPart[]
@@ -1042,6 +1037,13 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         }
         // Get non-cached signals from the service.
         return this._service?.getSignals(range, config) || nullPromise
+    }
+
+    getAllSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalCacheResponse | null> {
+        if (!this._activeMontage) {
+            return this.getAllRawSignals(range, config)
+        }
+        return this._activeMontage.getAllSignals(range, config)
     }
 
     getChannelAtYPosition (yPos: number) {
@@ -1212,22 +1214,14 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return true
     }
 
-    /**
-     * Level 1 of the three-level cache lifecycle. Tells the service-side worker
-     * to drop signal-array views and cancel in-flight caching, but preserves
-     * the mutex layout and the SAB allocation, so a subsequent reactivation
-     * can rebind the existing mutex shell cheaply via
-     * `BiosignalMutex.initSignalBuffers(..., overwrite=true)`.
-     *
-     * Use {@link releaseBuffers} (Level 2) when the SAB must also be released
-     * from the memory manager — for example on `unloadOnClose=true` with no
-     * intent to reactivate.
-     */
-    async releaseSignalArrays () {
-        Log.debug(`Releasing signal arrays in ${this.name}.`, SCOPE)
-        await Promise.all(this._montages.map(m => m.releaseSignalArrays()))
-        await this._service?.releaseSignalArrays()
-        this.signalCacheStatus = [0, 0]
+    lockAnnotations () {
+        for (const event of this._events) {
+            event.locked = true
+        }
+        for (const label of this._labels) {
+            label.locked = true
+        }
+        this.annotationsLocked = true
     }
 
     /**
@@ -1247,6 +1241,24 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             ids.push(this._service.id)
         }
         await this._memoryManager?.release(...ids)
+        this.signalCacheStatus = [0, 0]
+    }
+
+    /**
+     * Level 1 of the three-level cache lifecycle. Tells the service-side worker
+     * to drop signal-array views and cancel in-flight caching, but preserves
+     * the mutex layout and the SAB allocation, so a subsequent reactivation
+     * can rebind the existing mutex shell cheaply via
+     * `BiosignalMutex.initSignalBuffers(..., overwrite=true)`.
+     *
+     * Use {@link releaseBuffers} (Level 2) when the SAB must also be released
+     * from the memory manager — for example on `unloadOnClose=true` with no
+     * intent to reactivate.
+     */
+    async releaseSignalArrays () {
+        Log.debug(`Releasing signal arrays in ${this.name}.`, SCOPE)
+        await Promise.all(this._montages.map(m => m.releaseSignalArrays()))
+        await this._service?.releaseSignalArrays()
         this.signalCacheStatus = [0, 0]
     }
 
@@ -1401,6 +1413,13 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return true
     }
 
+    async requestSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalRequest> {
+        if (!this._service) {
+            return { status: 'error', reason: 'The resource has no signal data service.' }
+        }
+        return this._service.requestSignals(range, config)
+    }
+
     async setActiveMontage (montage: number | string | null) {
         const prevMontage = this.activeMontage
         if (montage === null) {
@@ -1451,57 +1470,8 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         }
     }
 
-    setInterruptions (interruptions: SignalInterruptionMap) {
-        const prevState = this.interruptions
-        this._interruptions = interruptions
-        // Set updated interruptions in montages.
-        for (const montage of this._montages) {
-            montage.setInterruptions(interruptions)
-        }
-        this.dispatchPropertyChangeEvent('interruptions', this.interruptions, prevState)
-    }
-
-    setTrustedInterruptions (interruptions: SignalInterruptionMap) {
-        this._trustedInterruptions = interruptions
-        this.setInterruptions(interruptions)
-        // A complete table makes every position's timing known — lift any navigation
-        // restriction immediately; the reader confirms with its next progress report once the
-        // activation flow has delivered the table to it.
-        this.exploredEnd = -1
-        if (this._service?.isReady) {
-            // The reader is already set up (e.g. injection after activation): deliver directly.
-            this._service.setInterruptions(interruptions, true)
-        }
-    }
-
     setDefaultSensitivity (value: number) {
         this._setPropertyValue('sensitivity', value)
-    }
-
-    async setSignalPolarityInverted (inverted: boolean, ...indices: number[]) {
-        if (!this._service) {
-            Log.error(`Cannot set signal polarity, the resource has no signal data service.`, SCOPE)
-            return false
-        }
-        if (!(await this._service.setSignalPolarityInverted(inverted, ...indices))) {
-            return false
-        }
-        const prevState = new Set(this._invertedSignals)
-        // Without indices the whole recording is marked; the channel count stands in for the
-        // source signal count, which only the reader's header knows.
-        const marked = indices.length ? indices : [...this._channels.keys()]
-        for (const index of marked) {
-            if (inverted) {
-                this._invertedSignals.add(index)
-            } else {
-                this._invertedSignals.delete(index)
-            }
-        }
-        // The montage derives from the source signals, so everything it has cached is stale even
-        // though nothing about the montage itself changed.
-        await this._activeMontage?.invalidateCache()
-        this.dispatchPropertyChangeEvent('invertedSignals', this._invertedSignals, prevState)
-        return true
     }
 
     async setHighpassFilter (value: number | null, target?: string | number, scope: string = 'recording') {
@@ -1542,6 +1512,16 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             }
         }
         this.dispatchPropertyChangeEvent('filters', this.filters, prevState)
+    }
+
+    setInterruptions (interruptions: SignalInterruptionMap) {
+        const prevState = this.interruptions
+        this._interruptions = interruptions
+        // Set updated interruptions in montages.
+        for (const montage of this._montages) {
+            montage.setInterruptions(interruptions)
+        }
+        this.dispatchPropertyChangeEvent('interruptions', this.interruptions, prevState)
     }
 
     async setLowpassFilter (value: number | null, target?: string | number, scope: string = 'recording') {
@@ -1614,6 +1594,45 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         this.dispatchPropertyChangeEvent('filters', this.filters, prevState)
     }
 
+    async setSignalPolarityInverted (inverted: boolean, ...indices: number[]) {
+        if (!this._service) {
+            Log.error(`Cannot set signal polarity, the resource has no signal data service.`, SCOPE)
+            return false
+        }
+        if (!(await this._service.setSignalPolarityInverted(inverted, ...indices))) {
+            return false
+        }
+        const prevState = new Set(this._invertedSignals)
+        // Without indices the whole recording is marked; the channel count stands in for the
+        // source signal count, which only the reader's header knows.
+        const marked = indices.length ? indices : [...this._channels.keys()]
+        for (const index of marked) {
+            if (inverted) {
+                this._invertedSignals.add(index)
+            } else {
+                this._invertedSignals.delete(index)
+            }
+        }
+        // The montage derives from the source signals, so everything it has cached is stale even
+        // though nothing about the montage itself changed.
+        await this._activeMontage?.invalidateCache()
+        this.dispatchPropertyChangeEvent('invertedSignals', this._invertedSignals, prevState)
+        return true
+    }
+
+    setTrustedInterruptions (interruptions: SignalInterruptionMap) {
+        this._trustedInterruptions = interruptions
+        this.setInterruptions(interruptions)
+        // A complete table makes every position's timing known — lift any navigation
+        // restriction immediately; the reader confirms with its next progress report once the
+        // activation flow has delivered the table to it.
+        this.exploredEnd = -1
+        if (this._service?.isReady) {
+            // The reader is already set up (e.g. injection after activation): deliver directly.
+            this._service.setInterruptions(interruptions, true)
+        }
+    }
+
     async setupCache () {
         if (!this._service) {
             Log.error(`Cannot setup cache before service has been set.`, SCOPE)
@@ -1647,25 +1666,6 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             return null
         })
         return result
-    }
-
-    /**
-     * Project `_derivationCacheSlots()` to the worker-message-friendly shape
-     * (`BiosignalCacheDerivationSlot[]`). The `SetupDerivation` reference itself is dropped (it
-     * carries display-state with no serialiser); the slot fields the materialisation pipeline
-     * actually needs — sizing, op, inputs, options — cross the boundary verbatim.
-     */
-    protected _derivationCacheSlotsForCommission (): BiosignalCacheDerivationSlot[] {
-        return this._derivationCacheSlots().map(s => ({
-            active: s.derivation.active,
-            label: s.derivation.label,
-            name: s.derivation.name,
-            operation: s.derivation.operation ?? 'linear',
-            options: s.derivation.options,
-            reference: s.derivation.reference,
-            sampleCount: s.sampleCount,
-            samplingRate: s.samplingRate,
-        }))
     }
 
     async unload () {

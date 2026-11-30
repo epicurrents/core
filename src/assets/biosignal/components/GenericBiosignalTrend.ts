@@ -23,12 +23,12 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
     /** For pdBSI trends: integration band `[hp, lp]` in Hz. */
     protected _band: [number, number] | undefined = undefined
     protected _cancelTrend: (() => void) | null = null
-    /** Incremented on every new computeTrend call so stale callbacks from a
-     *  cancelled computation are silently discarded. */
-    protected _computeVersion = 0
     /** End of the last successfully computed range in seconds from recording start.
      *  Set to Number.MAX_SAFE_INTEGER after a full-recording (no-range) run. */
     protected _computedUpToSec = 0
+    /** Incremented on every new computeTrend call so stale callbacks from a
+     *  cancelled computation are silently discarded. */
+    protected _computeVersion = 0
     /** True while computeTrend is running; prevents overlapping computations. */
     protected _computing = false
     /** For ratio trends: denominator band `[hp, lp]` in Hz. */

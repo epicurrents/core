@@ -40,8 +40,6 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
     protected _discontinuous = false
     /** Map of events as <position in seconds, list of events>. */
     protected _events = new Map<number, AnnotationEventTemplate[]>()
-    protected _fileTypeHeader: unknown | null = null
-    protected _header: GenericBiosignalHeader | null = null
     /** Map of recording interruptions as <data position, length> in seconds. */
     /**
      * Highest data-unit index up to which the recording has been contiguously decoded. On a
@@ -51,6 +49,8 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
      * releases (like the interruption table itself, it is knowledge, not cached data).
      */
     protected _exploredUnitEnd = 0
+    protected _fileTypeHeader: unknown | null = null
+    protected _header: GenericBiosignalHeader | null = null
     protected _interruptions = new Map<number, number>() as SignalInterruptionMap
     /**
      * True when the interruption table was provided complete from trusted external metadata
@@ -93,47 +93,34 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
     }
 
     /**
-     * Convert cache time (i.e. time without interruptions) to recording time.
-     * @param time - Cache time without interruptions.
-     * @returns Matching recording time (with interruptions).
+     * Recording-time end of the span within which view positions can be trusted, or -1 when
+     * navigation is unrestricted (continuous recording, or a complete trusted interruption
+     * table). Beyond this point on a restricted recording, the recording-time→record mapping
+     * would silently ignore unseen gaps and place signals at the wrong time.
      */
-    _cacheTimeToRecordingTime (time: number) {
-        if (time === NUMERIC_ERROR_VALUE) {
-            return time
+    protected _exploredRecordingEnd (): number {
+        if (!this._discontinuous || this._interruptionsComplete) {
+            return -1
         }
-        if (time < 0 || time > this._totalDataLength) {
-            Log.error(
-                `Cannot convert cache time to recording time, given time ${time} is out of recording bounds ` +
-                `(0 - ${this._totalDataLength}).`,
-            SCOPE)
-            return NUMERIC_ERROR_VALUE
+        if (!this._exploredUnitEnd) {
+            return 0
         }
-        if (!time || !this._discontinuous) {
-            return time
-        }
-        return this._dataUnitIndexToTime(time/this._dataUnitDuration)
+        const converted = this._dataUnitIndexToTime(this._exploredUnitEnd)
+        return converted === NUMERIC_ERROR_VALUE ? 0 : converted
     }
+
     /**
-     * Convert a data unit index into timestamp.
-     * @param index - Data unit index to convert.
-     * @returns Recording timestamp in seconds.
+     * Extend the contiguously explored span with a freshly decoded data-unit range. The range
+     * only counts when it is adjacent to (or overlaps) the current explored span — a decode at
+     * a detached position (e.g. the duration probe of the last record at setup) proves nothing
+     * about the gaps before it and must not advance the frontier.
      */
-    _dataUnitIndexToTime (index: number) {
-        if (index < 0 || index > this._dataUnitCount) {
-            Log.error(
-                `Cannot convert data unit index to time, given index ${index} is out of recording bounds ` +
-                `(0 - ${this._dataUnitCount}).`,
-            SCOPE)
-            return NUMERIC_ERROR_VALUE
+    protected _extendExploredUnits (unitStart: number, unitEnd: number) {
+        if (unitStart <= this._exploredUnitEnd && unitEnd > this._exploredUnitEnd) {
+            this._exploredUnitEnd = unitEnd
         }
-        let priorGapsTotal = 0
-        for (const intr of this._interruptions) {
-            if (intr[0] < index*this._dataUnitDuration) {
-                priorGapsTotal += intr[1]
-            }
-        }
-        return index*this._dataUnitDuration + priorGapsTotal
     }
+
     /**
      * Get the total interruption time between two points in recording time.
      * @param start - Starting time in recording seconds.
@@ -319,6 +306,49 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
         this._labels.push(...labelList)
     }
 
+    /**
+     * Convert cache time (i.e. time without interruptions) to recording time.
+     * @param time - Cache time without interruptions.
+     * @returns Matching recording time (with interruptions).
+     */
+    _cacheTimeToRecordingTime (time: number) {
+        if (time === NUMERIC_ERROR_VALUE) {
+            return time
+        }
+        if (time < 0 || time > this._totalDataLength) {
+            Log.error(
+                `Cannot convert cache time to recording time, given time ${time} is out of recording bounds ` +
+                `(0 - ${this._totalDataLength}).`,
+            SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        if (!time || !this._discontinuous) {
+            return time
+        }
+        return this._dataUnitIndexToTime(time/this._dataUnitDuration)
+    }
+    /**
+     * Convert a data unit index into timestamp.
+     * @param index - Data unit index to convert.
+     * @returns Recording timestamp in seconds.
+     */
+    _dataUnitIndexToTime (index: number) {
+        if (index < 0 || index > this._dataUnitCount) {
+            Log.error(
+                `Cannot convert data unit index to time, given index ${index} is out of recording bounds ` +
+                `(0 - ${this._dataUnitCount}).`,
+            SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        let priorGapsTotal = 0
+        for (const intr of this._interruptions) {
+            if (intr[0] < index*this._dataUnitDuration) {
+                priorGapsTotal += intr[1]
+            }
+        }
+        return index*this._dataUnitDuration + priorGapsTotal
+    }
+
     getEvents (range?: number[]) {
         const [start, end] = range && range.length === 2
                              ? [range[0], Math.min(range[1], this._totalRecordingLength)]
@@ -340,10 +370,6 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
             }
         }
         return events
-    }
-
-    getLabels () {
-        return this._labels
     }
 
     getInterruptions (range = [] as number[], useCacheTime = false): SignalInterruption[] {
@@ -386,6 +412,10 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
             }
         }
         return interruptions
+    }
+
+    getLabels () {
+        return this._labels
     }
 
     async getSignals (_range: number[], _config?: unknown): Promise<SignalCachePart|null> {
@@ -474,33 +504,8 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
         }
     }
 
-    /**
-     * Extend the contiguously explored span with a freshly decoded data-unit range. The range
-     * only counts when it is adjacent to (or overlaps) the current explored span — a decode at
-     * a detached position (e.g. the duration probe of the last record at setup) proves nothing
-     * about the gaps before it and must not advance the frontier.
-     */
-    protected _extendExploredUnits (unitStart: number, unitEnd: number) {
-        if (unitStart <= this._exploredUnitEnd && unitEnd > this._exploredUnitEnd) {
-            this._exploredUnitEnd = unitEnd
-        }
-    }
-
-    /**
-     * Recording-time end of the span within which view positions can be trusted, or -1 when
-     * navigation is unrestricted (continuous recording, or a complete trusted interruption
-     * table). Beyond this point on a restricted recording, the recording-time→record mapping
-     * would silently ignore unseen gaps and place signals at the wrong time.
-     */
-    protected _exploredRecordingEnd (): number {
-        if (!this._discontinuous || this._interruptionsComplete) {
-            return -1
-        }
-        if (!this._exploredUnitEnd) {
-            return 0
-        }
-        const converted = this._dataUnitIndexToTime(this._exploredUnitEnd)
-        return converted === NUMERIC_ERROR_VALUE ? 0 : converted
+    setFileTypeHeader(header: unknown): void {
+        this._fileTypeHeader = header
     }
 
     /**
@@ -514,10 +519,6 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
         if (complete) {
             this._interruptionsComplete = true
         }
-    }
-
-    setFileTypeHeader(header: unknown): void {
-        this._fileTypeHeader = header
     }
 
     setLabels (labels: AnnotationLabelTemplate[]) {

@@ -42,11 +42,6 @@ export default abstract class GenericBiosignalService extends GenericService imp
      * it with the terminal result.
      */
     protected _pendingSignalRequests = new Map<number, (result: SignalRequest) => void>()
-    /** Parent recording of this loader. */
-    protected _recording: BiosignalResource
-    /** Resolved or rejected based on the success of worker setup. */
-    protected _setupWorker: Promise<BiosignalSetupResponse> | null = null
-    protected _signalBufferStart = INDEX_NOT_ASSIGNED
     /**
      * Newest read waiting for the in-flight one to finish, or `null` when nothing waits. Holds one
      * entry at most: a newer read displaces the waiting one and resolves it as superseded.
@@ -58,6 +53,19 @@ export default abstract class GenericBiosignalService extends GenericService imp
     } | null = null
     /** True while a {@link getSignals} commission is in flight. */
     protected _readInFlight = false
+    /** Parent recording of this loader. */
+    protected _recording: BiosignalResource
+    /** Resolved or rejected based on the success of worker setup. */
+    protected _setupWorker: Promise<BiosignalSetupResponse> | null = null
+    protected _signalBufferStart = INDEX_NOT_ASSIGNED
+
+    constructor (recording: BiosignalResource, worker?: Worker, manager?: MemoryManager) {
+        super(SCOPE, worker)
+        this._recording = recording
+        if (manager) {
+            this._manager = manager
+        }
+    }
 
     get hasQueuedRead () {
         return this._queuedRead !== null
@@ -74,11 +82,35 @@ export default abstract class GenericBiosignalService extends GenericService imp
         return this._worker
     }
 
-    constructor (recording: BiosignalResource, worker?: Worker, manager?: MemoryManager) {
-        super(SCOPE, worker)
-        this._recording = recording
-        if (manager) {
-            this._manager = manager
+    /**
+     * Run one `get-signals` commission and, once it settles, start whichever read queued up behind
+     * it. Failures are contained so the in-flight flag is always released; leaking it would strand
+     * every later read.
+     */
+    protected async _dispatchRead (
+        range: number[],
+        config?: ConfigChannelFilter
+    ): Promise<SignalCacheResponse> {
+        this._readInFlight = true
+        try {
+            const commission = this._commissionWorker(
+                'get-signals',
+                new Map<string, unknown>([
+                    ['range', range],
+                    ['config', config],
+                ])
+            )
+            return await (commission.promise as Promise<SignalCacheResponse>)
+        } catch (e: unknown) {
+            Log.error(`Reading montage signals failed: ${(e as Error)?.message ?? e}.`, SCOPE)
+            return null
+        } finally {
+            this._readInFlight = false
+            const queued = this._queuedRead
+            if (queued) {
+                this._queuedRead = null
+                this._dispatchRead(queued.range, queued.config).then(queued.resolve)
+            }
         }
     }
 
@@ -129,93 +161,6 @@ export default abstract class GenericBiosignalService extends GenericService imp
             })
         }
         return this._dispatchRead(range, config)
-    }
-
-    /**
-     * Run one `get-signals` commission and, once it settles, start whichever read queued up behind
-     * it. Failures are contained so the in-flight flag is always released; leaking it would strand
-     * every later read.
-     */
-    protected async _dispatchRead (
-        range: number[],
-        config?: ConfigChannelFilter
-    ): Promise<SignalCacheResponse> {
-        this._readInFlight = true
-        try {
-            const commission = this._commissionWorker(
-                'get-signals',
-                new Map<string, unknown>([
-                    ['range', range],
-                    ['config', config],
-                ])
-            )
-            return await (commission.promise as Promise<SignalCacheResponse>)
-        } catch (e: unknown) {
-            Log.error(`Reading montage signals failed: ${(e as Error)?.message ?? e}.`, SCOPE)
-            return null
-        } finally {
-            this._readInFlight = false
-            const queued = this._queuedRead
-            if (queued) {
-                this._queuedRead = null
-                this._dispatchRead(queued.range, queued.config).then(queued.resolve)
-            }
-        }
-    }
-
-    async setInterruptions (interruptions: SignalInterruptionMap, complete = false): Promise<boolean> {
-        if (!(await this._isStudyReady())) {
-            return false
-        }
-        // Map is serialized as an array of [start, duration] pairs for postMessage.
-        const commission = this._commissionWorker(
-            'set-interruptions',
-            new Map<string, unknown>([
-                ['complete', complete],
-                ['interruptions', [...interruptions.entries()]],
-            ])
-        )
-        try {
-            await commission.promise
-            return true
-        } catch (e: unknown) {
-            Log.error(`Setting reader interruptions failed: ${(e as Error)?.message ?? e}.`, SCOPE)
-            return false
-        }
-    }
-
-    async setSignalPolarityInverted (inverted: boolean, ...indices: number[]): Promise<boolean> {
-        if (!(await this._isStudyReady())) {
-            return false
-        }
-        const commission = this._commissionWorker(
-            'set-signal-polarity',
-            new Map<string, unknown>([
-                ['inverted', inverted],
-                ['indices', indices],
-            ])
-        )
-        try {
-            await commission.promise
-            return true
-        } catch (e: unknown) {
-            Log.error(`Setting signal polarity failed: ${(e as Error)?.message ?? e}.`, SCOPE)
-            return false
-        }
-    }
-
-    async requestSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalRequest> {
-        if (!(await this._isStudyReady())) {
-            return { status: 'error', reason: 'The study is not ready.' }
-        }
-        const commission = this._commissionWorker(
-            'request-signals',
-            new Map<string, unknown>([
-                ['range', range],
-                ['config', config],
-            ])
-        )
-        return commission.promise as Promise<SignalRequest>
     }
 
     async handleMessage (message: WorkerResponse) {
@@ -386,6 +331,61 @@ export default abstract class GenericBiosignalService extends GenericService imp
             return true
         }
         return super._handleWorkerCommission(message)
+    }
+
+    async requestSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalRequest> {
+        if (!(await this._isStudyReady())) {
+            return { status: 'error', reason: 'The study is not ready.' }
+        }
+        const commission = this._commissionWorker(
+            'request-signals',
+            new Map<string, unknown>([
+                ['range', range],
+                ['config', config],
+            ])
+        )
+        return commission.promise as Promise<SignalRequest>
+    }
+
+    async setInterruptions (interruptions: SignalInterruptionMap, complete = false): Promise<boolean> {
+        if (!(await this._isStudyReady())) {
+            return false
+        }
+        // Map is serialized as an array of [start, duration] pairs for postMessage.
+        const commission = this._commissionWorker(
+            'set-interruptions',
+            new Map<string, unknown>([
+                ['complete', complete],
+                ['interruptions', [...interruptions.entries()]],
+            ])
+        )
+        try {
+            await commission.promise
+            return true
+        } catch (e: unknown) {
+            Log.error(`Setting reader interruptions failed: ${(e as Error)?.message ?? e}.`, SCOPE)
+            return false
+        }
+    }
+
+    async setSignalPolarityInverted (inverted: boolean, ...indices: number[]): Promise<boolean> {
+        if (!(await this._isStudyReady())) {
+            return false
+        }
+        const commission = this._commissionWorker(
+            'set-signal-polarity',
+            new Map<string, unknown>([
+                ['inverted', inverted],
+                ['indices', indices],
+            ])
+        )
+        try {
+            await commission.promise
+            return true
+        } catch (e: unknown) {
+            Log.error(`Setting signal polarity failed: ${(e as Error)?.message ?? e}.`, SCOPE)
+            return false
+        }
     }
 
     async setupCache (

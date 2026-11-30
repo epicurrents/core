@@ -168,14 +168,16 @@ export default class MixedFileSystemItem implements FileSystemItem {
             typeof url === 'string' ? url : url.href
         )
     }
+
     /* Class properties */
     protected _directories: MixedFileSystemItem[] = []
+    protected _file?: File
     protected _files: MixedFileSystemItem[] = []
     protected _name: string
     protected _path: string
     protected _type: FileSystemItemType
-    protected _file?: File
     protected _url?: string
+
     /**
      * Create a new mixed filesystem item.
      * @param name - Name of this item on the file system.
@@ -202,6 +204,14 @@ export default class MixedFileSystemItem implements FileSystemItem {
     set directories (value: MixedFileSystemItem[]) {
         this._directories = value
     }
+
+    get file () {
+        return this._file
+    }
+    set file (value: File | undefined) {
+        this._file = value
+    }
+
     get files () {
         return this._files
     }
@@ -224,12 +234,6 @@ export default class MixedFileSystemItem implements FileSystemItem {
         return this._type
     }
 
-    get file () {
-        return this._file
-    }
-    set file (value: File | undefined) {
-        this._file = value
-    }
     get url () {
         return this._url
     }

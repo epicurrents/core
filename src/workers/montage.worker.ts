@@ -57,6 +57,13 @@ export class MontageWorker extends BaseWorker {
         ['shutdown', this.shutdown],
         ['update-settings', this.updateSettings],
     ])
+    /**
+     * Request number of the most recent `get-signals` commission. Older commissions still in the
+     * chain check this against their own `rn` and skip the heavy work if a newer request has
+     * arrived — under rapid scrolling only the latest viewport is interesting, and processing
+     * stale commissions just queues up more lock activity without any visible benefit.
+     */
+    protected _lastSignalsRn = -1
     /** Montage processer. */
     protected _montage = null as MontageProcessor | null
     protected _name = ''
@@ -70,13 +77,6 @@ export class MontageWorker extends BaseWorker {
      * fetch finishes much faster once contention is gone.
      */
     protected _signalsChain: Promise<void> = Promise.resolve()
-    /**
-     * Request number of the most recent `get-signals` commission. Older commissions still in the
-     * chain check this against their own `rn` and skip the heavy work if a newer request has
-     * arrived — under rapid scrolling only the latest viewport is interesting, and processing
-     * stale commissions just queues up more lock activity without any visible benefit.
-     */
-    protected _lastSignalsRn = -1
 
     constructor () {
         super()
@@ -148,6 +148,20 @@ export class MontageWorker extends BaseWorker {
         await myTurn
         return true
     }
+
+    /**
+     * Discard the derived signals cached for this montage, so the next request recomputes them from
+     * the source signals. Needed when the source data changes under the montage; a filter change
+     * invalidates on its own as part of `set-filters`.
+     * @param msgData - Data property from the message to the worker.
+     * @returns True if action was successful, false otherwise.
+     */
+    async invalidateCache (msgData: WorkerMessage['data']) {
+        await this._montage?.invalidateOutputCache()
+        Log.debug(`Derived signal cache invalidated.`, SCOPE)
+        return this._success(msgData)
+    }
+
     /**
      *
      * @param msgData - Data property from the message to the worker.
@@ -168,18 +182,7 @@ export class MontageWorker extends BaseWorker {
         Log.debug(`Channel mapping complete.`, SCOPE)
         return this._success(msgData)
     }
-    /**
-     * Discard the derived signals cached for this montage, so the next request recomputes them from
-     * the source signals. Needed when the source data changes under the montage; a filter change
-     * invalidates on its own as part of `set-filters`.
-     * @param msgData - Data property from the message to the worker.
-     * @returns True if action was successful, false otherwise.
-     */
-    async invalidateCache (msgData: WorkerMessage['data']) {
-        await this._montage?.invalidateOutputCache()
-        Log.debug(`Derived signal cache invalidated.`, SCOPE)
-        return this._success(msgData)
-    }
+
     /**
      *
      * @param msgData - Data property from the message to the worker.
@@ -271,25 +274,7 @@ export class MontageWorker extends BaseWorker {
         Log.debug(`Filters updated.`, SCOPE)
         return this._success(msgData, { updated: someUpdated } as SetFiltersResponse)
     }
-    /**
-     * Take over a signal cache that already exists on the commissioning side.
-     *
-     * Refused on a worker thread and answered by {@link MontageWorkerSubstitute}. The commission
-     * carries a live {@link SignalDataCache}, an object whose methods a structured clone does not
-     * carry, so the only context that can accept one is a context sharing the caller's heap. A
-     * worker takes its input through `setup-input-mutex` or `setup-input-cache` instead.
-     * @param msgData - Data property from the message to the worker.
-     * @returns False, always; the refusal is the answer.
-     */
-    // The refusal needs no await, but the signature is the action map's.
-    // eslint-disable-next-line @typescript-eslint/require-await
-    async setupCache (msgData: WorkerMessage['data']) {
-        return this._failure(
-            msgData,
-            `A montage worker cannot take over a cache held on another thread; ` +
-            `use 'setup-input-mutex' or 'setup-input-cache'.`
-        )
-    }
+
     /**
      *
      * @param msgData - Data property from the message to the worker.
@@ -320,6 +305,52 @@ export class MontageWorker extends BaseWorker {
             return this._failure(msgData, `Setting up shared worker cache in the montage worker failed.`)
         }
     }
+
+    /**
+     * Sets interruptions in the source recording to the montage worker.
+     * @param msgData - Data property from the message to the worker.
+     * @returns True if action was successful, false otherwise.
+     */
+    async setInterruptions (msgData: WorkerMessage['data']) {
+        const data = this._validate(
+            msgData as MontageWorkerCommission['set-interruptions'],
+            {
+                interruptions: 'Array'
+            },
+            this._montage !== null
+        )
+        if (!data) {
+            return false
+        }
+        const newInterruptions = new Map<number, number>() as SignalInterruptionMap
+        for (const intr of data.interruptions) {
+            newInterruptions.set(intr.start, intr.duration)
+        }
+        this._montage?.setInterruptions(newInterruptions)
+        Log.debug(`New data interruptions set.`, SCOPE)
+        return this._success(msgData)
+    }
+
+    /**
+     * Take over a signal cache that already exists on the commissioning side.
+     *
+     * Refused on a worker thread and answered by {@link MontageWorkerSubstitute}. The commission
+     * carries a live {@link SignalDataCache}, an object whose methods a structured clone does not
+     * carry, so the only context that can accept one is a context sharing the caller's heap. A
+     * worker takes its input through `setup-input-mutex` or `setup-input-cache` instead.
+     * @param msgData - Data property from the message to the worker.
+     * @returns False, always; the refusal is the answer.
+     */
+    // The refusal needs no await, but the signature is the action map's.
+    // eslint-disable-next-line @typescript-eslint/require-await
+    async setupCache (msgData: WorkerMessage['data']) {
+        return this._failure(
+            msgData,
+            `A montage worker cannot take over a cache held on another thread; ` +
+            `use 'setup-input-mutex' or 'setup-input-cache'.`
+        )
+    }
+
     /**
      *
      * @param msgData - Data property from the message to the worker.
@@ -353,30 +384,7 @@ export class MontageWorker extends BaseWorker {
             return this._failure(msgData, `Failed to set up input mutex in the montage worker.`)
         }
     }
-    /**
-     * Sets interruptions in the source recording to the montage worker.
-     * @param msgData - Data property from the message to the worker.
-     * @returns True if action was successful, false otherwise.
-     */
-    async setInterruptions (msgData: WorkerMessage['data']) {
-        const data = this._validate(
-            msgData as MontageWorkerCommission['set-interruptions'],
-            {
-                interruptions: 'Array'
-            },
-            this._montage !== null
-        )
-        if (!data) {
-            return false
-        }
-        const newInterruptions = new Map<number, number>() as SignalInterruptionMap
-        for (const intr of data.interruptions) {
-            newInterruptions.set(intr.start, intr.duration)
-        }
-        this._montage?.setInterruptions(newInterruptions)
-        Log.debug(`New data interruptions set.`, SCOPE)
-        return this._success(msgData)
-    }
+
     /**
      *
      * @param msgData - Data property from the message to the worker.

@@ -93,20 +93,6 @@ export default class SignalReaderOpQueue {
     }
 
     /**
-     * Wait until no operation is queued or in flight.
-     *
-     * Aborting an op does not end it: {@link supersedeAll} fires the abort signal and returns at
-     * once, while the op's body carries on from wherever it had reached. A caller about to take the
-     * backing buffer away has to wait for that body to finish, or a write already past its abort
-     * check lands after the buffer is gone.
-     */
-    async whenIdle (): Promise<void> {
-        while (this._pumpPromise) {
-            await this._pumpPromise
-        }
-    }
-
-    /**
      * Supersede every pending operation regardless of stream. The release path uses this when
      * the backing buffer is going away: queued ops are dropped and settled, the in-flight op is
      * aborted, and nothing can touch the released buffer afterwards.
@@ -136,6 +122,20 @@ export default class SignalReaderOpQueue {
         this._queue = keep
         if (this._current && this._current.op.stream === stream) {
             this._current.controller.abort()
+        }
+    }
+
+    /**
+     * Wait until no operation is queued or in flight.
+     *
+     * Aborting an op does not end it: {@link supersedeAll} fires the abort signal and returns at
+     * once, while the op's body carries on from wherever it had reached. A caller about to take the
+     * backing buffer away has to wait for that body to finish, or a write already past its abort
+     * check lands after the buffer is gone.
+     */
+    async whenIdle (): Promise<void> {
+        while (this._pumpPromise) {
+            await this._pumpPromise
         }
     }
 }

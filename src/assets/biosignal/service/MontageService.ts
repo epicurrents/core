@@ -74,8 +74,8 @@ export default class MontageService extends GenericService implements BiosignalM
     }
     /** Commissions sent and not yet answered, which a stopping worker is given time to answer. */
     private _inFlight = new Set<Promise<void>>()
-    private _mutex = null as null | BiosignalMutex
     private _montage: BiosignalMontage
+    private _mutex = null as null | BiosignalMutex
     /**
      * Newest read waiting for the in-flight one to finish, or `null` when nothing waits. Holds one
      * entry at most: a newer read displaces the waiting one. See {@link getSignals}.
@@ -93,16 +93,6 @@ export default class MontageService extends GenericService implements BiosignalM
     private _stopCancelled = false
     /** The worker shutdown in progress; a request arriving during it waits for it and starts a new worker. */
     private _stopping: Promise<void> | null = null
-
-    get hasQueuedRead () {
-        return this._queuedRead !== null
-    }
-    get mutex () {
-        return this._mutex
-    }
-    get name () {
-        return this._montage.name
-    }
 
     /**
      * Create a new montage service to handle relaying commission to and from the montage worker.
@@ -134,13 +124,133 @@ export default class MontageService extends GenericService implements BiosignalM
         this._worker?.addEventListener('message', this.handleMessage.bind(this))
     }
 
-    /**
-     * Copy montage state for a commission as plain data. A host application may wrap the montage, and the service
-     * reached through it, in reactive proxies, and a worker started on demand is set up from inside such a call, where
-     * every object read off `this` is a proxy that cannot be posted to a worker. Binary data stays by reference.
-     */
-    private _plain<T> (value: T): T {
-        return toPlainData(value) as T
+    /** Is the worker yet to be started on demand. */
+    private get _deferred () {
+        return this._createWorker !== null && this._worker === null
+    }
+
+    get hasQueuedRead () {
+        return this._queuedRead !== null
+    }
+    get mutex () {
+        return this._mutex
+    }
+    get name () {
+        return this._montage.name
+    }
+
+    private _commissionCache (cache: SignalDataCache) {
+        this._initWaiters('setup-cache')
+        const montage = this._commissionWorker(
+            'setup-cache',
+            new Map<string, unknown>([
+                ['cache', cache],
+                ['dataDuration', this._montage.recording.dataDuration],
+                ['recordingDuration', this._montage.recording.totalDuration],
+            ])
+        )
+        return montage.promise as Promise<SetupCacheResponse>
+    }
+
+    private _commissionFilters () {
+        // TODO: Don't flood the worker with multiple requests for the same thing.
+        // This can happen when changing filters on multiple channels at the same time.
+        const channelFilters = this._montage.channels.map(c => {
+            return {
+                bandreject: [...c?.filters.bandreject],
+                highpass: c?.highpassFilter,
+                lowpass: c?.lowpassFilter,
+                notch: c?.notchFilter,
+            } as BiosignalChannelFilters
+        })
+        const filters = this._commissionWorker(
+            'set-filters',
+            new Map<string, unknown>([
+                ['filters', JSON.stringify(this._montage.filters)],
+                ['name', this._montage.name],
+                ['channels', channelFilters],
+            ])
+        )
+        return filters.promise as Promise<SetFiltersResponse>
+    }
+
+    private async _commissionInputMutex (inputProps: MutexExportProperties) {
+        if (!this._manager?.buffer) {
+            Log.error(`Cannot set up montage before manager has been initialized.`, SCOPE)
+            return { success: false }
+        }
+        // We will use the generic setup-cache action to wait for this setup to complete.
+        this._initWaiters('setup-cache')
+        // Only reserve SAB space when output-side caching is actually enabled.
+        // When precacheMontages is falsy every getSignals call recomputes from the input mutex on
+        // the fly, so an output buffer would be permanently empty allocation.
+        if (precachesMontages()) {
+            // Lock cell (1) + meta fields (5: allocated, start, end, data_unit_duration,
+            // window_epoch). Must track the meta-field set in BiosignalMutex.
+            let totalMem = 6
+            const dataFieldsLen = BiosignalMutex.SIGNAL_DATA_POS
+            for (const chan of this._montage.channels) {
+                if (chan) {
+                    // TODO: allocate memory for channel signals as well.
+                }
+                totalMem += dataFieldsLen
+            }
+            const bufferPart = await this.requestMemory(totalMem)
+            if (!bufferPart || !this._memoryRange) {
+                Log.error(`Allocating memory for montage failed.`, SCOPE)
+                return { success: false }
+            }
+        }
+        this._mutex = new BiosignalMutex({ coupledProps: inputProps })
+        const montage = this._commissionWorker(
+            'setup-input-mutex',
+            new Map<string, unknown>([
+                ['montage', this._montage.name],
+                ['config', this._plain(this._montage.config)],
+                ['input', this._plain(BiosignalMutex.convertPropertiesForCoupling(inputProps))],
+                ['bufferStart', this._memoryRange?.start ?? 0],
+                ['dataDuration', this._montage.recording.dataDuration],
+                ['recordingDuration', this._montage.recording.totalDuration],
+                ['setupChannels', this._plain(this._montage.setup.channels)],
+            ])
+        )
+        return montage.promise as Promise<SetupMutexResponse>
+    }
+
+    private _commissionSetupWorker () {
+        this._initWaiters('setup-worker')
+        const commission = this._commissionWorker(
+            'setup-worker',
+            new Map<string, unknown>([
+                ['config', this._plain(this._montage.config)],
+                ['montage', this._montage.name],
+                ['namespace', this._montage.modality],
+                ['settings', window.__EPICURRENTS__.RUNTIME?.SETTINGS._CLONABLE],
+                ['setupChannels', this._plain(this._montage.setup.channels)],
+            ])
+        )
+        return commission.promise as Promise<SetupWorkerResponse>
+    }
+
+    private _commissionSharedWorker (inputPort: MessagePort) {
+        // We will use the generic setup-cache action to wait for this setup to complete.
+        this._initWaiters('setup-cache')
+        const montage = this._commissionWorker(
+            'setup-input-cache',
+            new Map<string, unknown>([
+                ['montage', this._montage.name],
+                ['config', this._plain(this._montage.config)],
+                // `port`, as `MontageWorkerCommission['setup-input-cache']` declares and the
+                // worker's validation requires. Sent under any other name the property is simply
+                // absent, validation refuses the commission, and the shared-worker cache path
+                // fails every time it is used.
+                ['port', inputPort],
+                ['dataDuration', this._montage.recording.dataDuration],
+                ['recordingDuration', this._montage.recording.totalDuration],
+                ['setupChannels', this._plain(this._montage.setup.channels)],
+            ])
+        )
+        return montage.promise as Promise<SetupSharedWorkerResponse>
     }
 
     protected _commissionWorker (
@@ -158,9 +268,74 @@ export default class MontageService extends GenericService implements BiosignalM
         return commission
     }
 
-    /** Is the worker yet to be started on demand. */
-    private get _deferred () {
-        return this._createWorker !== null && this._worker === null
+    /**
+     * Run one `get-signals` commission and start whichever read queued up behind it. Failures are
+     * contained so the in-flight flag is always released; leaking it would strand every later read.
+     */
+    private async _dispatchRead (
+        range: number[],
+        config?: ConfigChannelFilter & { overwriteRequest?: boolean }
+    ): Promise<GetSignalsResponse> {
+        this._readInFlight = true
+        try {
+            await this._start()
+            const signals = this._commissionWorker(
+                'get-signals',
+                new Map<string, unknown>([
+                    ['range', range],
+                    ['config', config],
+                    ['montage', this.name],
+                ]),
+                undefined,
+                { overwriteRequest: config?.overwriteRequest }
+            )
+            return await (signals.promise as Promise<GetSignalsResponse>)
+        } catch (e: unknown) {
+            Log.error(`Deriving montage signals failed: ${(e as Error)?.message ?? e}.`, SCOPE)
+            return { success: false }
+        } finally {
+            this._readInFlight = false
+            const queued = this._queuedRead
+            if (queued) {
+                this._queuedRead = null
+                this._dispatchRead(queued.range, queued.config).then(queued.resolve)
+            }
+        }
+    }
+
+    /**
+     * Copy montage state for a commission as plain data. A host application may wrap the montage, and the service
+     * reached through it, in reactive proxies, and a worker started on demand is set up from inside such a call, where
+     * every object read off `this` is a proxy that cannot be posted to a worker. Binary data stays by reference.
+     */
+    private _plain<T> (value: T): T {
+        return toPlainData(value) as T
+    }
+
+    private _postInterruptions (interruptions: SignalInterruptionMap) {
+        // Convert interruptions into a JSON friendly format.
+        const interruptionList = []
+        for (const intr of interruptions.entries()) {
+            interruptionList.push({ start: intr[0], duration: intr[1] })
+        }
+        this._worker?.postMessage({
+            action: 'set-interruptions',
+            interruptions: interruptionList
+        } as MontageWorkerCommission['set-interruptions'])
+    }
+
+    /**
+     * Whether a setup recorded just now needs no commission, because the service has no worker and the next start
+     * replays it. A setup arriving while the worker is being stopped means the montage is in use again, so the stop
+     * is cancelled where it still can be and waited for either way: a commission sent to a worker that is shutting
+     * down is rejected with it.
+     */
+    private async _setupIsDeferred () {
+        if (this._stopping) {
+            this._stopCancelled = true
+            await this._stopping.catch(() => undefined)
+        }
+        return this._deferred
     }
 
     /**
@@ -255,20 +430,6 @@ export default class MontageService extends GenericService implements BiosignalM
         return this._stopping
     }
 
-    /**
-     * Whether a setup recorded just now needs no commission, because the service has no worker and the next start
-     * replays it. A setup arriving while the worker is being stopped means the montage is in use again, so the stop
-     * is cancelled where it still can be and waited for either way: a commission sent to a worker that is shutting
-     * down is rejected with it.
-     */
-    private async _setupIsDeferred () {
-        if (this._stopping) {
-            this._stopCancelled = true
-            await this._stopping.catch(() => undefined)
-        }
-        return this._deferred
-    }
-
     cacheMontageSignals () {
         if (!this._montage) {
             Log.error(`Cannot cache montage signals, the montage has not been set up.`, SCOPE)
@@ -316,41 +477,6 @@ export default class MontageService extends GenericService implements BiosignalM
             })
         }
         return this._dispatchRead(range, config)
-    }
-
-    /**
-     * Run one `get-signals` commission and start whichever read queued up behind it. Failures are
-     * contained so the in-flight flag is always released; leaking it would strand every later read.
-     */
-    private async _dispatchRead (
-        range: number[],
-        config?: ConfigChannelFilter & { overwriteRequest?: boolean }
-    ): Promise<GetSignalsResponse> {
-        this._readInFlight = true
-        try {
-            await this._start()
-            const signals = this._commissionWorker(
-                'get-signals',
-                new Map<string, unknown>([
-                    ['range', range],
-                    ['config', config],
-                    ['montage', this.name],
-                ]),
-                undefined,
-                { overwriteRequest: config?.overwriteRequest }
-            )
-            return await (signals.promise as Promise<GetSignalsResponse>)
-        } catch (e: unknown) {
-            Log.error(`Deriving montage signals failed: ${(e as Error)?.message ?? e}.`, SCOPE)
-            return { success: false }
-        } finally {
-            this._readInFlight = false
-            const queued = this._queuedRead
-            if (queued) {
-                this._queuedRead = null
-                this._dispatchRead(queued.range, queued.config).then(queued.resolve)
-            }
-        }
     }
 
     async handleMessage (message: WorkerResponse) {
@@ -445,6 +571,15 @@ export default class MontageService extends GenericService implements BiosignalM
         return false
     }
 
+    async invalidateCache () {
+        if (this._deferred) {
+            // A worker that has not started holds no cache to invalidate.
+            return
+        }
+        const commission = this._commissionWorker('invalidate-cache')
+        await commission.promise
+    }
+
     async mapChannels (): Promise<void> {
         await this._start()
         const channels = this._commissionWorker(
@@ -454,6 +589,10 @@ export default class MontageService extends GenericService implements BiosignalM
             ])
         )
         return channels.promise as Promise<void>
+    }
+
+    async releaseWorker () {
+        await this._stop()
     }
 
     async remapChannels (): Promise<boolean> {
@@ -482,37 +621,6 @@ export default class MontageService extends GenericService implements BiosignalM
         return true
     }
 
-    setInterruptions (interruptions: SignalInterruptionMap) {
-        if (this._createWorker) {
-            // Recorded with a worker running too: the worker started after a release is given the newest ones.
-            this._deferredSetup.interruptions = interruptions
-        }
-        if (this._worker) {
-            this._postInterruptions(interruptions)
-        }
-    }
-
-    private _postInterruptions (interruptions: SignalInterruptionMap) {
-        // Convert interruptions into a JSON friendly format.
-        const interruptionList = []
-        for (const intr of interruptions.entries()) {
-            interruptionList.push({ start: intr[0], duration: intr[1] })
-        }
-        this._worker?.postMessage({
-            action: 'set-interruptions',
-            interruptions: interruptionList
-        } as MontageWorkerCommission['set-interruptions'])
-    }
-
-    async invalidateCache () {
-        if (this._deferred) {
-            // A worker that has not started holds no cache to invalidate.
-            return
-        }
-        const commission = this._commissionWorker('invalidate-cache')
-        await commission.promise
-    }
-
     async setFilters (): Promise<SetFiltersResponse> {
         if (!this._montage) {
             return { success: false, updated: false }
@@ -524,26 +632,14 @@ export default class MontageService extends GenericService implements BiosignalM
         return this._commissionFilters()
     }
 
-    private _commissionFilters () {
-        // TODO: Don't flood the worker with multiple requests for the same thing.
-        // This can happen when changing filters on multiple channels at the same time.
-        const channelFilters = this._montage.channels.map(c => {
-            return {
-                bandreject: [...c?.filters.bandreject],
-                highpass: c?.highpassFilter,
-                lowpass: c?.lowpassFilter,
-                notch: c?.notchFilter,
-            } as BiosignalChannelFilters
-        })
-        const filters = this._commissionWorker(
-            'set-filters',
-            new Map<string, unknown>([
-                ['filters', JSON.stringify(this._montage.filters)],
-                ['name', this._montage.name],
-                ['channels', channelFilters],
-            ])
-        )
-        return filters.promise as Promise<SetFiltersResponse>
+    setInterruptions (interruptions: SignalInterruptionMap) {
+        if (this._createWorker) {
+            // Recorded with a worker running too: the worker started after a release is given the newest ones.
+            this._deferredSetup.interruptions = interruptions
+        }
+        if (this._worker) {
+            this._postInterruptions(interruptions)
+        }
     }
 
     async setupMontageWithCache (cache: SignalDataCache) {
@@ -560,19 +656,6 @@ export default class MontageService extends GenericService implements BiosignalM
         return this._commissionCache(cache)
     }
 
-    private _commissionCache (cache: SignalDataCache) {
-        this._initWaiters('setup-cache')
-        const montage = this._commissionWorker(
-            'setup-cache',
-            new Map<string, unknown>([
-                ['cache', cache],
-                ['dataDuration', this._montage.recording.dataDuration],
-                ['recordingDuration', this._montage.recording.totalDuration],
-            ])
-        )
-        return montage.promise as Promise<SetupCacheResponse>
-    }
-
     async setupMontageWithInputMutex (inputProps: MutexExportProperties) {
         if (!this._montage) {
             Log.error('Cannot set up montage without valid montage configuration.', SCOPE)
@@ -585,49 +668,6 @@ export default class MontageService extends GenericService implements BiosignalM
             }
         }
         return this._commissionInputMutex(inputProps)
-    }
-
-    private async _commissionInputMutex (inputProps: MutexExportProperties) {
-        if (!this._manager?.buffer) {
-            Log.error(`Cannot set up montage before manager has been initialized.`, SCOPE)
-            return { success: false }
-        }
-        // We will use the generic setup-cache action to wait for this setup to complete.
-        this._initWaiters('setup-cache')
-        // Only reserve SAB space when output-side caching is actually enabled.
-        // When precacheMontages is falsy every getSignals call recomputes from the input mutex on
-        // the fly, so an output buffer would be permanently empty allocation.
-        if (precachesMontages()) {
-            // Lock cell (1) + meta fields (5: allocated, start, end, data_unit_duration,
-            // window_epoch). Must track the meta-field set in BiosignalMutex.
-            let totalMem = 6
-            const dataFieldsLen = BiosignalMutex.SIGNAL_DATA_POS
-            for (const chan of this._montage.channels) {
-                if (chan) {
-                    // TODO: allocate memory for channel signals as well.
-                }
-                totalMem += dataFieldsLen
-            }
-            const bufferPart = await this.requestMemory(totalMem)
-            if (!bufferPart || !this._memoryRange) {
-                Log.error(`Allocating memory for montage failed.`, SCOPE)
-                return { success: false }
-            }
-        }
-        this._mutex = new BiosignalMutex({ coupledProps: inputProps })
-        const montage = this._commissionWorker(
-            'setup-input-mutex',
-            new Map<string, unknown>([
-                ['montage', this._montage.name],
-                ['config', this._plain(this._montage.config)],
-                ['input', this._plain(BiosignalMutex.convertPropertiesForCoupling(inputProps))],
-                ['bufferStart', this._memoryRange?.start ?? 0],
-                ['dataDuration', this._montage.recording.dataDuration],
-                ['recordingDuration', this._montage.recording.totalDuration],
-                ['setupChannels', this._plain(this._montage.setup.channels)],
-            ])
-        )
-        return montage.promise as Promise<SetupMutexResponse>
     }
 
     async setupMontageWithSharedWorker (inputPort: MessagePort) {
@@ -644,27 +684,6 @@ export default class MontageService extends GenericService implements BiosignalM
         return this._commissionSharedWorker(inputPort)
     }
 
-    private _commissionSharedWorker (inputPort: MessagePort) {
-        // We will use the generic setup-cache action to wait for this setup to complete.
-        this._initWaiters('setup-cache')
-        const montage = this._commissionWorker(
-            'setup-input-cache',
-            new Map<string, unknown>([
-                ['montage', this._montage.name],
-                ['config', this._plain(this._montage.config)],
-                // `port`, as `MontageWorkerCommission['setup-input-cache']` declares and the
-                // worker's validation requires. Sent under any other name the property is simply
-                // absent, validation refuses the commission, and the shared-worker cache path
-                // fails every time it is used.
-                ['port', inputPort],
-                ['dataDuration', this._montage.recording.dataDuration],
-                ['recordingDuration', this._montage.recording.totalDuration],
-                ['setupChannels', this._plain(this._montage.setup.channels)],
-            ])
-        )
-        return montage.promise as Promise<SetupSharedWorkerResponse>
-    }
-
     async setupWorker () {
         if (this._createWorker) {
             this._deferredSetup.worker = true
@@ -673,25 +692,6 @@ export default class MontageService extends GenericService implements BiosignalM
             }
         }
         return this._commissionSetupWorker()
-    }
-
-    private _commissionSetupWorker () {
-        this._initWaiters('setup-worker')
-        const commission = this._commissionWorker(
-            'setup-worker',
-            new Map<string, unknown>([
-                ['config', this._plain(this._montage.config)],
-                ['montage', this._montage.name],
-                ['namespace', this._montage.modality],
-                ['settings', window.__EPICURRENTS__.RUNTIME?.SETTINGS._CLONABLE],
-                ['setupChannels', this._plain(this._montage.setup.channels)],
-            ])
-        )
-        return commission.promise as Promise<SetupWorkerResponse>
-    }
-
-    async releaseWorker () {
-        await this._stop()
     }
 
     async unload (releaseFromManager = true) {

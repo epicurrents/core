@@ -45,6 +45,15 @@ export type BiosignalMutexOptions =
 
 export default class BiosignalMutex extends IOMutex implements SignalCacheMutex {
 
+    /**
+     * Duration of one data unit in milliseconds (Int32, always a whole number).
+     * All range values (RANGE_ALLOCATED, RANGE_START, RANGE_END) are stored as data-unit counts;
+     * multiply by this value ÷ 1000 to obtain seconds.
+     * Default 1000 ms = 1 second preserves backward compatibility with existing biosignal data.
+     */
+    static readonly DATA_UNIT_DURATION_LENGTH = 1
+    static readonly DATA_UNIT_DURATION_NAME = 'data_unit_duration'
+    static readonly DATA_UNIT_DURATION_POS = 3
     /** 32-bit position of the buffer master lock. */
     static readonly MASTER_LOCK_POS = 0
     /** Timeot (in ms) for waiting the buffer master lock to be lifted. */
@@ -71,27 +80,6 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     static readonly RANGE_START_NAME = 'start'
     /** Array index of the signal range start value. */
     static readonly RANGE_START_POS = 1
-    /**
-     * Duration of one data unit in milliseconds (Int32, always a whole number).
-     * All range values (RANGE_ALLOCATED, RANGE_START, RANGE_END) are stored as data-unit counts;
-     * multiply by this value ÷ 1000 to obtain seconds.
-     * Default 1000 ms = 1 second preserves backward compatibility with existing biosignal data.
-     */
-    static readonly DATA_UNIT_DURATION_LENGTH = 1
-    static readonly DATA_UNIT_DURATION_NAME = 'data_unit_duration'
-    static readonly DATA_UNIT_DURATION_POS = 3
-    /**
-     * Window-epoch seqlock counter (Int32). The writer increments it immediately before the first
-     * and immediately after the last write of every window-metadata mutation, so an odd value means
-     * "mid-mutation" and an even value means "stable". Consumers in other threads validate a
-     * lock-free snapshot by reading the epoch (must be even), reading the window metadata and
-     * signal data, and re-reading the epoch (must be unchanged). Comparison is equality-only, so
-     * Int32 wraparound is harmless. Note that the pre-initialisation meta seed (`EMPTY_FIELD`) is
-     * an odd value, so an uninitialised epoch cell reads as mid-mutation — fail-safe by default.
-     */
-    static readonly WINDOW_EPOCH_LENGTH = 1
-    static readonly WINDOW_EPOCH_NAME = 'window_epoch'
-    static readonly WINDOW_EPOCH_POS = 4
 
     // Signal meta fields
     /** Name of the signal data field. */
@@ -119,6 +107,18 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     static readonly SIGNAL_UPDATED_START_NAME = 'updated_start'
     /** Array index of the signal updated range start value. */
     static readonly SIGNAL_UPDATED_START_POS = 1
+    /**
+     * Window-epoch seqlock counter (Int32). The writer increments it immediately before the first
+     * and immediately after the last write of every window-metadata mutation, so an odd value means
+     * "mid-mutation" and an even value means "stable". Consumers in other threads validate a
+     * lock-free snapshot by reading the epoch (must be even), reading the window metadata and
+     * signal data, and re-reading the epoch (must be unchanged). Comparison is equality-only, so
+     * Int32 wraparound is harmless. Note that the pre-initialisation meta seed (`EMPTY_FIELD`) is
+     * an odd value, so an uninitialised epoch cell reads as mid-mutation — fail-safe by default.
+     */
+    static readonly WINDOW_EPOCH_LENGTH = 1
+    static readonly WINDOW_EPOCH_NAME = 'window_epoch'
+    static readonly WINDOW_EPOCH_POS = 4
 
     static convertPropertiesForCoupling (props: MutexExportProperties) {
         // Convert typed array constructors into strings.
@@ -162,8 +162,128 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         return Math.ceil(dataLength/dataUnitDuration - 1e-6)*dataUnitDuration
     }
 
+    /**
+     * Wait for the master data buffer to be unlocked.
+     * @returns true once the buffer is available, false if timed out.
+     */
+    protected _awaitBufferLock = () => {
+        if (!this._bufferLock) {
+            return true
+        }
+        const totalRetries = 5
+        let retriesLeft = totalRetries
+        while (retriesLeft) {
+            const lockState = Atomics.wait(
+                this._bufferLock,
+                BiosignalMutex.MASTER_LOCK_POS,
+                BiosignalMutex.MASTER_LOCK_VALUE,
+                BiosignalMutex.MASTER_LOCK_TIMEOUT
+            )
+            if (lockState === 'not-equal') {
+                return true
+            } else if (lockState === 'timed-out') {
+                Log.warn(`Master buffer lock timed out.`, SCOPE)
+                return false
+            } else {
+                Log.debug(
+                    `Waiting for master buffer lock to open, retry ${totalRetries - retriesLeft + 1}/${totalRetries}.`,
+                    SCOPE
+                )
+            }
+            retriesLeft--
+        }
+        return false
+    }
     /** Master lock of the buffer holding this mutex. */
     protected _bufferLock = null as Int32Array | null
+    /**
+     * Increment the window-epoch counter by one. Never called bare from mutation code — always
+     * through {@link _withWindowEpochBracket}, which guarantees the increments come in pairs
+     * even when the mutation throws. An unpaired increment inverts the counter's parity
+     * permanently (odd stays odd through every later pair), which reads as "mid-mutation
+     * forever" to every consumer.
+     */
+    protected _bumpWindowEpoch = () => {
+        // The meta view is always constructed as an Int32Array; its declared type is the
+        // wider TypedNumberArray union, which Atomics operations reject.
+        const view = this._outputMeta.view as Int32Array | null
+        if (!view) {
+            return
+        }
+        Atomics.add(view, BiosignalMutex.WINDOW_EPOCH_POS, 1)
+        Atomics.notify(view, BiosignalMutex.WINDOW_EPOCH_POS)
+    }
+    /**
+     * Get up-to-date signal data, anchored at the window start (see {@link _windowAnchoredSamples}).
+     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
+     */
+    protected _getSignals = async (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT) => {
+        const sigs = [] as Float32Array[]
+        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
+            const dataViews = scope === IOMutex.MUTEX_SCOPE.INPUT
+                              ? this._inputDataViews
+                              : (this._outputData?.arrays || []).map(a => a.view)
+            for (let i=0; i<dataViews.length; i++) {
+                // Get the updated signal data end
+                const updatedEndPos = (await this._getDataFieldValue(
+                                          scope, i, BiosignalMutex.SIGNAL_UPDATED_END_NAME
+                                      ) || [NUMERIC_ERROR_VALUE])[0]
+                if (updatedEndPos === NUMERIC_ERROR_VALUE) {
+                    Log.warn(`Could not verify input signals; updated range end was not found.`, SCOPE)
+                }
+                sigs.push(this._windowAnchoredSamples(dataViews[i] as Float32Array, updatedEndPos))
+            }
+        })
+        return sigs
+    }
+    /**
+     * Get the sampling rate for a buffered signal.
+     * @param index - Index of the signal in signalViews.
+     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
+     * @returns Sampling rate or 0 on error.
+     */
+    protected _signalSamplingRate = async (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<number> => {
+        const samplingRate = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
+            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
+                                          ? this._inputDataViews
+                                          : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
+            if (index < 0 || index >= signalViews.length) {
+                Log.error(`Cannot read signal sampling rate with an out of bound index ${index} ` +
+                          `(${signalViews.length} signals buffered).`, SCOPE)
+                return 0
+            }
+            return signalViews[index][BiosignalMutex.SIGNAL_SAMPLING_RATE_POS]
+        })
+        return samplingRate
+    }
+    /**
+     * Get the range of updated values for a buffered signal.
+     * @param index - Index of the signal in signalViews.
+     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
+     * @returns Range as [start, end] or empty array on error.
+     */
+    protected _signalUpdatedRange = async (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<Float32Array[]> => {
+        const range = [] as Float32Array[]
+        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
+            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
+                                        ? this._inputDataViews as Float32Array[]
+                                        : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
+            if (index < 0 || index >= signalViews.length) {
+                Log.error(`Cannot read updated signal range with an out of bound index ${index} ` +
+                          `(${signalViews.length} signals buffered).`, SCOPE)
+                return
+            }
+            range.push(signalViews[index].subarray(
+                BiosignalMutex.SIGNAL_UPDATED_START_POS,
+                BiosignalMutex.SIGNAL_UPDATED_START_POS + BiosignalMutex.SIGNAL_UPDATED_START_LENGTH
+            ))
+            range.push(signalViews[index].subarray(
+                BiosignalMutex.SIGNAL_UPDATED_END_POS,
+                BiosignalMutex.SIGNAL_UPDATED_END_POS + BiosignalMutex.SIGNAL_UPDATED_END_LENGTH
+            ))
+        })
+        return range
+    }
 
     /**
      * Instantiate a shared memory mutex for biosignal data. All parameters are immutable after initialiation.
@@ -287,6 +407,62 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         }
     }
 
+    /**
+     * Duration of one data unit in milliseconds, as stored in the SAB.
+     * Returns null when no output buffer has been initialised.
+     * Divide by 1000 to obtain seconds. Default 1000 means one data unit = one second.
+     */
+    get dataUnitDurationMs (): Promise<number | null> {
+        if (!this._outputData) {
+            return Promise.resolve(null)
+        }
+        return this._getMetaFieldValue(IOMutex.MUTEX_SCOPE.OUTPUT, BiosignalMutex.DATA_UNIT_DURATION_NAME)
+            .then((result) => result ? (result as Int32Array)[0] : null)
+    }
+
+    /** True when this mutex has an output buffer (i.e. was not constructed with `inputOnly`). */
+    get hasOutputBuffer (): boolean {
+        return this._outputData != null
+    }
+
+    // Most of the public getters are just aliases for the protected output functions.
+
+    get inputRangeAllocated (): Promise<number | null> {
+        return this._getRangeAllocated(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
+            return result ? (result.data as Float32Array)[0] : result
+        })
+    }
+
+    get inputRangeEnd (): Promise<number | null> {
+        return this._getRangeEnd(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
+            return result ? (result.data as Float32Array)[0] : result
+        })
+    }
+
+    get inputRangeStart (): Promise<number | null> {
+        return this._getRangeStart(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
+            return result ? (result.data as Float32Array)[0] : result
+        })
+    }
+
+    get inputSignalProperties (): Promise<{ [field: string]: number }[] | null> {
+        return this._getSignalProperties(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
+            if (!result) {
+                return result
+            }
+            const props = [] as { [field: string]: number }[]
+            for (const prop of result) {
+                if (!prop.data) {
+                    continue
+                }
+                props.push({
+                    [prop.name]: prop.data[0]
+                })
+            }
+            return props
+        })
+    }
+
     // Some getters as shorthands for functions that require value checks etc.
 
     /**
@@ -325,6 +501,93 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         ).then((rangeStart) => {
             const startValue = rangeStart && rangeStart.length ? rangeStart[0] : null
             return startValue
+        })
+    }
+
+    get inputSignals (): Promise<Float32Array[]> {
+        return this._getSignals(IOMutex.MUTEX_SCOPE.INPUT)
+    }
+
+    get inputSignalSamplingRates (): Promise<number>[] {
+        const rates = [] as Promise<number>[]
+        for (let i=0; i<this._inputDataViews.length; i++) {
+            rates.push(this._signalSamplingRate(i, IOMutex.MUTEX_SCOPE.INPUT))
+        }
+        return rates
+    }
+
+    /**
+     * Per-channel `{ start, end }` sample positions of the contiguous loaded subrange inside the
+     * input cache's current `[inputRangeStart, inputRangeEnd]` window. Mirrors
+     * {@link outputSignalUpdatedRanges} but reads from the INPUT scope, which on a montage-side
+     * mutex is the EDF worker's SAB writes. Used by `MontageProcessor` to detect cache misses
+     * non-invasively — a single read per `getSignals` request, not a polling loop.
+     */
+    get inputSignalUpdatedRanges (): Promise<{ start: number, end: number }>[] {
+        const ranges = [] as Promise<{ start: number, end: number }>[]
+        for (let i=0; i<this._inputDataViews.length; i++) {
+            ranges.push(
+                this._signalUpdatedRange(i, IOMutex.MUTEX_SCOPE.INPUT).then(async (range) => {
+                    return {
+                        start: range[0][0],
+                        end: range[1][0],
+                    }
+                })
+            )
+        }
+        return ranges
+    }
+
+    get inputSignalViews (): Promise<Float32Array[]| null> {
+        return this._getSingalViews(IOMutex.MUTEX_SCOPE.INPUT)
+    }
+
+    get outputRangeAllocated (): Promise<number | null> {
+        if (!this._outputData) {
+            return Promise.resolve(null)
+        }
+        return this._getRangeAllocated(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
+            return result ? (result.data as Float32Array)[0] : result
+        })
+    }
+
+    get outputRangeEnd (): Promise<number | null> {
+        if (!this._outputData) {
+            return Promise.resolve(null)
+        }
+        return this._getRangeEnd(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
+            return result ? (result.data as Float32Array)[0] : result
+        })
+    }
+
+    get outputRangeStart (): Promise<number | null> {
+        if (!this._outputData) {
+            return Promise.resolve(null)
+        }
+        return this._getRangeStart(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
+            return result ? (result.data as Float32Array)[0] : result
+        })
+    }
+
+    get outputSignalArrays (): ArrayBufferArray[] {
+        return this._outputData?.arrays || []
+    }
+
+    get outputSignalProperties (): Promise<{ [field: string]: number }[] | null> {
+        return this._getSignalProperties(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
+            if (!result) {
+                return result
+            }
+            const props = [] as { [field: string]: number }[]
+            for (const prop of result) {
+                if (!prop.data) {
+                    continue
+                }
+                props.push({
+                    [prop.name]: prop.data[0] as number
+                })
+            }
+            return props
         })
     }
 
@@ -367,149 +630,6 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         })
     }
 
-    // Most of the public getters are just aliases for the protected output functions.
-
-    get inputRangeAllocated (): Promise<number | null> {
-        return this._getRangeAllocated(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
-            return result ? (result.data as Float32Array)[0] : result
-        })
-    }
-
-    get inputRangeEnd (): Promise<number | null> {
-        return this._getRangeEnd(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
-            return result ? (result.data as Float32Array)[0] : result
-        })
-    }
-
-    get inputRangeStart (): Promise<number | null> {
-        return this._getRangeStart(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
-            return result ? (result.data as Float32Array)[0] : result
-        })
-    }
-
-    /** True when this mutex has an output buffer (i.e. was not constructed with `inputOnly`). */
-    get hasOutputBuffer (): boolean {
-        return this._outputData != null
-    }
-
-    get outputRangeAllocated (): Promise<number | null> {
-        if (!this._outputData) {
-            return Promise.resolve(null)
-        }
-        return this._getRangeAllocated(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
-            return result ? (result.data as Float32Array)[0] : result
-        })
-    }
-
-    get outputRangeEnd (): Promise<number | null> {
-        if (!this._outputData) {
-            return Promise.resolve(null)
-        }
-        return this._getRangeEnd(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
-            return result ? (result.data as Float32Array)[0] : result
-        })
-    }
-
-    get outputRangeStart (): Promise<number | null> {
-        if (!this._outputData) {
-            return Promise.resolve(null)
-        }
-        return this._getRangeStart(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
-            return result ? (result.data as Float32Array)[0] : result
-        })
-    }
-
-    /**
-     * Duration of one data unit in milliseconds, as stored in the SAB.
-     * Returns null when no output buffer has been initialised.
-     * Divide by 1000 to obtain seconds. Default 1000 means one data unit = one second.
-     */
-    get dataUnitDurationMs (): Promise<number | null> {
-        if (!this._outputData) {
-            return Promise.resolve(null)
-        }
-        return this._getMetaFieldValue(IOMutex.MUTEX_SCOPE.OUTPUT, BiosignalMutex.DATA_UNIT_DURATION_NAME)
-            .then((result) => result ? (result as Int32Array)[0] : null)
-    }
-
-    get inputSignalProperties (): Promise<{ [field: string]: number }[] | null> {
-        return this._getSignalProperties(IOMutex.MUTEX_SCOPE.INPUT).then((result) => {
-            if (!result) {
-                return result
-            }
-            const props = [] as { [field: string]: number }[]
-            for (const prop of result) {
-                if (!prop.data) {
-                    continue
-                }
-                props.push({
-                    [prop.name]: prop.data[0]
-                })
-            }
-            return props
-        })
-    }
-
-    get inputSignals (): Promise<Float32Array[]> {
-        return this._getSignals(IOMutex.MUTEX_SCOPE.INPUT)
-    }
-
-    get inputSignalSamplingRates (): Promise<number>[] {
-        const rates = [] as Promise<number>[]
-        for (let i=0; i<this._inputDataViews.length; i++) {
-            rates.push(this._signalSamplingRate(i, IOMutex.MUTEX_SCOPE.INPUT))
-        }
-        return rates
-    }
-
-    /**
-     * Per-channel `{ start, end }` sample positions of the contiguous loaded subrange inside the
-     * input cache's current `[inputRangeStart, inputRangeEnd]` window. Mirrors
-     * {@link outputSignalUpdatedRanges} but reads from the INPUT scope, which on a montage-side
-     * mutex is the EDF worker's SAB writes. Used by `MontageProcessor` to detect cache misses
-     * non-invasively — a single read per `getSignals` request, not a polling loop.
-     */
-    get inputSignalUpdatedRanges (): Promise<{ start: number, end: number }>[] {
-        const ranges = [] as Promise<{ start: number, end: number }>[]
-        for (let i=0; i<this._inputDataViews.length; i++) {
-            ranges.push(
-                this._signalUpdatedRange(i, IOMutex.MUTEX_SCOPE.INPUT).then(async (range) => {
-                    return {
-                        start: range[0][0],
-                        end: range[1][0],
-                    }
-                })
-            )
-        }
-        return ranges
-    }
-
-    get inputSignalViews (): Promise<Float32Array[]| null> {
-        return this._getSingalViews(IOMutex.MUTEX_SCOPE.INPUT)
-    }
-
-    get outputSignalArrays (): ArrayBufferArray[] {
-        return this._outputData?.arrays || []
-    }
-
-    get outputSignalProperties (): Promise<{ [field: string]: number }[] | null> {
-        return this._getSignalProperties(IOMutex.MUTEX_SCOPE.OUTPUT).then((result) => {
-            if (!result) {
-                return result
-            }
-            const props = [] as { [field: string]: number }[]
-            for (const prop of result) {
-                if (!prop.data) {
-                    continue
-                }
-                props.push({
-                    [prop.name]: prop.data[0] as number
-                })
-            }
-            return props
-        })
-    }
-
     get outputSignals (): Promise<Float32Array[]> {
         return this._getSignals(IOMutex.MUTEX_SCOPE.OUTPUT)
     }
@@ -548,92 +668,6 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     /////////////////////////////////////////////////////////////////////////
     //////                      INTERNAL METHODS                      ///////
     /////////////////////////////////////////////////////////////////////////
-
-    /**
-     * Wait for the master data buffer to be unlocked.
-     * @returns true once the buffer is available, false if timed out.
-     */
-    protected _awaitBufferLock = () => {
-        if (!this._bufferLock) {
-            return true
-        }
-        const totalRetries = 5
-        let retriesLeft = totalRetries
-        while (retriesLeft) {
-            const lockState = Atomics.wait(
-                this._bufferLock,
-                BiosignalMutex.MASTER_LOCK_POS,
-                BiosignalMutex.MASTER_LOCK_VALUE,
-                BiosignalMutex.MASTER_LOCK_TIMEOUT
-            )
-            if (lockState === 'not-equal') {
-                return true
-            } else if (lockState === 'timed-out') {
-                Log.warn(`Master buffer lock timed out.`, SCOPE)
-                return false
-            } else {
-                Log.debug(
-                    `Waiting for master buffer lock to open, retry ${totalRetries - retriesLeft + 1}/${totalRetries}.`,
-                    SCOPE
-                )
-            }
-            retriesLeft--
-        }
-        return false
-    }
-
-    /**
-     * Increment the window-epoch counter by one. Never called bare from mutation code — always
-     * through {@link _withWindowEpochBracket}, which guarantees the increments come in pairs
-     * even when the mutation throws. An unpaired increment inverts the counter's parity
-     * permanently (odd stays odd through every later pair), which reads as "mid-mutation
-     * forever" to every consumer.
-     */
-    protected _bumpWindowEpoch = () => {
-        // The meta view is always constructed as an Int32Array; its declared type is the
-        // wider TypedNumberArray union, which Atomics operations reject.
-        const view = this._outputMeta.view as Int32Array | null
-        if (!view) {
-            return
-        }
-        Atomics.add(view, BiosignalMutex.WINDOW_EPOCH_POS, 1)
-        Atomics.notify(view, BiosignalMutex.WINDOW_EPOCH_POS)
-    }
-
-    /**
-     * Run a window-metadata mutation inside a window-epoch bracket: the epoch is bumped to odd
-     * before `f` runs and back to even when it settles — **including when `f` throws** — so a
-     * failed mutation can never leave the counter permanently odd. The closing bump also runs
-     * when the mutation half-completed and errored: the epoch's contract is "a mutation is in
-     * progress", not "the contents are good" — a failed mutation is done mutating, and its
-     * caller reports the failure through its own channel.
-     *
-     * If the epoch is already odd at open (a prior bracket died without its closing bump —
-     * a bug in a mutation path, not a normal state), parity is repaired first and a warning
-     * logged, so a single historical flip cannot blind every consumer for the rest of the
-     * session. Runs while the caller holds the output write lock; mutating calls are
-     * serialised by the write lock, so brackets never nest.
-     */
-    protected async _withWindowEpochBracket<T> (f: () => Promise<T> | T): Promise<T> {
-        const view = this._outputMeta.view as Int32Array | null
-        if (view) {
-            const current = Atomics.load(view, BiosignalMutex.WINDOW_EPOCH_POS)
-            if (current % 2 !== 0) {
-                Log.warn(
-                    `Window epoch was odd (${current}) at bracket open; repairing parity. ` +
-                    `A previous mutation must have failed to close its bracket.`,
-                    SCOPE
-                )
-                this._bumpWindowEpoch()
-            }
-        }
-        this._bumpWindowEpoch()
-        try {
-            return await f()
-        } finally {
-            this._bumpWindowEpoch()
-        }
-    }
 
     /**
      * Get the amount of memory (in seconds of signal range) allocated to the signal data.
@@ -699,44 +733,6 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     }
 
     /**
-     * The samples of one channel view a reader may index, from the window start up to the updated range end. Index 0
-     * is always the first sample of the window, which is how every consumer positions a time in the returned array;
-     * samples before the updated range start have not been written and read as zero. Starting the array at the
-     * updated range start instead shifts every read by that start whenever a part was written ahead of the window's
-     * beginning, as a view part loaded before the fill reaches it is.
-     * @param view - A channel's data view, its meta fields included.
-     * @param updatedEnd - The channel's updated range end, in samples from the window start.
-     */
-    protected _windowAnchoredSamples (view: Float32Array, updatedEnd: number) {
-        // The empty sentinel and the error value are both negative, and neither has any samples to read.
-        return view.subarray(this._outputDataFieldsLen, this._outputDataFieldsLen + Math.max(updatedEnd, 0))
-    }
-
-    /**
-     * Get up-to-date signal data, anchored at the window start (see {@link _windowAnchoredSamples}).
-     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
-     */
-    protected _getSignals = async (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT) => {
-        const sigs = [] as Float32Array[]
-        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
-            const dataViews = scope === IOMutex.MUTEX_SCOPE.INPUT
-                              ? this._inputDataViews
-                              : (this._outputData?.arrays || []).map(a => a.view)
-            for (let i=0; i<dataViews.length; i++) {
-                // Get the updated signal data end
-                const updatedEndPos = (await this._getDataFieldValue(
-                                          scope, i, BiosignalMutex.SIGNAL_UPDATED_END_NAME
-                                      ) || [NUMERIC_ERROR_VALUE])[0]
-                if (updatedEndPos === NUMERIC_ERROR_VALUE) {
-                    Log.warn(`Could not verify input signals; updated range end was not found.`, SCOPE)
-                }
-                sigs.push(this._windowAnchoredSamples(dataViews[i] as Float32Array, updatedEndPos))
-            }
-        })
-        return sigs
-    }
-
-    /**
      * Get the entire data arrays holding both signal properties and data.
      * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
      */
@@ -751,53 +747,52 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     }
 
     /**
-     * Get the sampling rate for a buffered signal.
-     * @param index - Index of the signal in signalViews.
-     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
-     * @returns Sampling rate or 0 on error.
+     * The samples of one channel view a reader may index, from the window start up to the updated range end. Index 0
+     * is always the first sample of the window, which is how every consumer positions a time in the returned array;
+     * samples before the updated range start have not been written and read as zero. Starting the array at the
+     * updated range start instead shifts every read by that start whenever a part was written ahead of the window's
+     * beginning, as a view part loaded before the fill reaches it is.
+     * @param view - A channel's data view, its meta fields included.
+     * @param updatedEnd - The channel's updated range end, in samples from the window start.
      */
-    protected _signalSamplingRate = async (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<number> => {
-        const samplingRate = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
-            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
-                                          ? this._inputDataViews
-                                          : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
-            if (index < 0 || index >= signalViews.length) {
-                Log.error(`Cannot read signal sampling rate with an out of bound index ${index} ` +
-                          `(${signalViews.length} signals buffered).`, SCOPE)
-                return 0
-            }
-            return signalViews[index][BiosignalMutex.SIGNAL_SAMPLING_RATE_POS]
-        })
-        return samplingRate
+    protected _windowAnchoredSamples (view: Float32Array, updatedEnd: number) {
+        // The empty sentinel and the error value are both negative, and neither has any samples to read.
+        return view.subarray(this._outputDataFieldsLen, this._outputDataFieldsLen + Math.max(updatedEnd, 0))
     }
 
     /**
-     * Get the range of updated values for a buffered signal.
-     * @param index - Index of the signal in signalViews.
-     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
-     * @returns Range as [start, end] or empty array on error.
+     * Run a window-metadata mutation inside a window-epoch bracket: the epoch is bumped to odd
+     * before `f` runs and back to even when it settles — **including when `f` throws** — so a
+     * failed mutation can never leave the counter permanently odd. The closing bump also runs
+     * when the mutation half-completed and errored: the epoch's contract is "a mutation is in
+     * progress", not "the contents are good" — a failed mutation is done mutating, and its
+     * caller reports the failure through its own channel.
+     *
+     * If the epoch is already odd at open (a prior bracket died without its closing bump —
+     * a bug in a mutation path, not a normal state), parity is repaired first and a warning
+     * logged, so a single historical flip cannot blind every consumer for the rest of the
+     * session. Runs while the caller holds the output write lock; mutating calls are
+     * serialised by the write lock, so brackets never nest.
      */
-    protected _signalUpdatedRange = async (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<Float32Array[]> => {
-        const range = [] as Float32Array[]
-        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
-            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
-                                        ? this._inputDataViews as Float32Array[]
-                                        : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
-            if (index < 0 || index >= signalViews.length) {
-                Log.error(`Cannot read updated signal range with an out of bound index ${index} ` +
-                          `(${signalViews.length} signals buffered).`, SCOPE)
-                return
+    protected async _withWindowEpochBracket<T> (f: () => Promise<T> | T): Promise<T> {
+        const view = this._outputMeta.view as Int32Array | null
+        if (view) {
+            const current = Atomics.load(view, BiosignalMutex.WINDOW_EPOCH_POS)
+            if (current % 2 !== 0) {
+                Log.warn(
+                    `Window epoch was odd (${current}) at bracket open; repairing parity. ` +
+                    `A previous mutation must have failed to close its bracket.`,
+                    SCOPE
+                )
+                this._bumpWindowEpoch()
             }
-            range.push(signalViews[index].subarray(
-                BiosignalMutex.SIGNAL_UPDATED_START_POS,
-                BiosignalMutex.SIGNAL_UPDATED_START_POS + BiosignalMutex.SIGNAL_UPDATED_START_LENGTH
-            ))
-            range.push(signalViews[index].subarray(
-                BiosignalMutex.SIGNAL_UPDATED_END_POS,
-                BiosignalMutex.SIGNAL_UPDATED_END_POS + BiosignalMutex.SIGNAL_UPDATED_END_LENGTH
-            ))
-        })
-        return range
+        }
+        this._bumpWindowEpoch()
+        try {
+            return await f()
+        } finally {
+            this._bumpWindowEpoch()
+        }
     }
 
     /////////////////////////////////////////////////////////////////////////

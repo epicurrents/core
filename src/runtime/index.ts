@@ -118,6 +118,13 @@ export default class RuntimeStateManager extends GenericAsset implements StateMa
         state.INTERFACE = value
     }
 
+    get isInitialized () {
+        return this._isInitialized
+    }
+    set isInitialized (value: boolean) {
+        this._setPropertyValue('isInitialized', value)
+    }
+
     get MODULES () {
         return state.MODULES
     }
@@ -132,13 +139,6 @@ export default class RuntimeStateManager extends GenericAsset implements StateMa
 
     get WORKERS () {
         return state.WORKERS
-    }
-
-    get isInitialized () {
-        return this._isInitialized
-    }
-    set isInitialized (value: boolean) {
-        this._setPropertyValue('isInitialized', value)
     }
 
     /**

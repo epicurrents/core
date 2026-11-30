@@ -29,12 +29,13 @@ const NAME_ORDER = new Intl.Collator()
 
 export default abstract class GenericDataset extends GenericResource implements BaseDataset {
     protected _connectorIn: DatasourceConnector | null
+    protected _connectorOut: DatasourceConnector | null
     /** Number of studies this dataset has started loading as it listed them from its input data source. */
     protected _eagerLoadCount = 0
-    protected _connectorOut: DatasourceConnector | null
     protected _outputConflictResolution: ConnectorWriteFileOptions = { overwrite: true }
     protected _resources: DatasetResourceContext[] = []
     protected _resourceSorting: ResourceSortingInstructions
+
     /**
      * Create a new dataset with the given properties.
      * @param name - Name of the dataset.
@@ -121,6 +122,17 @@ export default abstract class GenericDataset extends GenericResource implements 
         }
     }
 
+    get activeResources () {
+        const activeResources: DataResource[] = []
+        for (const rCtx of this._resources) {
+            if (rCtx.resource.isActive) {
+                // Add active child resource if set, otherwise the resource itself.
+                activeResources.push(rCtx.resource.activeChildResource || rCtx.resource)
+            }
+        }
+        return activeResources
+    }
+
     /** Returns the input connector if it is a `database` connector, `null` otherwise. */
     protected get _dbConnectorIn (): DatabaseConnector | null {
         if (this._connectorIn?.type === 'database') {
@@ -149,17 +161,6 @@ export default abstract class GenericDataset extends GenericResource implements 
             return this._connectorOut as FileSystemConnector
         }
         return null
-    }
-
-    get activeResources () {
-        const activeResources: DataResource[] = []
-        for (const rCtx of this._resources) {
-            if (rCtx.resource.isActive) {
-                // Add active child resource if set, otherwise the resource itself.
-                activeResources.push(rCtx.resource.activeChildResource || rCtx.resource)
-            }
-        }
-        return activeResources
     }
 
     get hasInputSource () {

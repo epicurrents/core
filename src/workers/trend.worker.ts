@@ -39,7 +39,6 @@ export class TrendWorker extends BaseWorker {
         ['shutdown',                 this.shutdown.bind(this)],
         ['update-settings',          this.updateSettings.bind(this)],
     ])
-
     protected _namespace = ''
     protected _processor: TrendProcessor | null = null
 
@@ -80,6 +79,23 @@ export class TrendWorker extends BaseWorker {
             this._postMessage({ action: 'trend-error', error: String(e), name: data.name, rn: msgData.rn })
             return this._failure(msgData, e as string)
         }
+    }
+
+    async setInterruptions (msgData: WorkerMessage['data']) {
+        const data = this._validate(
+            msgData as TrendWorkerCommission['set-interruptions'],
+            { interruptions: 'Array' },
+            this._processor !== null
+        )
+        if (!data || !this._processor) {
+            return this._failure(msgData)
+        }
+        const interruptions = new Map<number, number>(
+            data.interruptions as [number, number][]
+        )
+        this._processor.setInterruptions(interruptions)
+        Log.debug(`TrendWorker: ${interruptions.size} interruption(s) set.`, SCOPE)
+        return this._success(msgData)
     }
 
     async setupTrend (msgData: WorkerMessage['data']) {
@@ -152,20 +168,10 @@ export class TrendWorker extends BaseWorker {
         return this._success(msgData)
     }
 
-    async setInterruptions (msgData: WorkerMessage['data']) {
-        const data = this._validate(
-            msgData as TrendWorkerCommission['set-interruptions'],
-            { interruptions: 'Array' },
-            this._processor !== null
-        )
-        if (!data || !this._processor) {
-            return this._failure(msgData)
-        }
-        const interruptions = new Map<number, number>(
-            data.interruptions as [number, number][]
-        )
-        this._processor.setInterruptions(interruptions)
-        Log.debug(`TrendWorker: ${interruptions.size} interruption(s) set.`, SCOPE)
+    async shutdown (msgData: WorkerMessage['data']) {
+        await this._processor?.destroy()
+        this._processor = null
+        Log.debug(`TrendWorker shut down.`, SCOPE)
         return this._success(msgData)
     }
 
@@ -194,13 +200,6 @@ export class TrendWorker extends BaseWorker {
                 )
             }
         }
-        return this._success(msgData)
-    }
-
-    async shutdown (msgData: WorkerMessage['data']) {
-        await this._processor?.destroy()
-        this._processor = null
-        Log.debug(`TrendWorker shut down.`, SCOPE)
         return this._success(msgData)
     }
 }

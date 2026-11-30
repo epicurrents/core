@@ -43,30 +43,6 @@ export default class TrendService extends GenericService implements BiosignalTre
         this._worker?.addEventListener('message', this.handleMessage.bind(this))
     }
 
-    /**
-     * Reposition the worker's input views after the source (reader) service's buffer region has
-     * moved in a memory-manager rearrange. The trend service holds no managed allocation of its
-     * own, so the manager cannot reach it through the managed-services loop — the owning
-     * resource forwards the move here instead.
-     * @param moves - Region moves performed in the rearrange, in 32-bit element indices.
-     * @returns Promise that resolves true when the worker has acknowledged the reposition.
-     */
-    async shiftInputPositions (moves: BufferRangeMove[]): Promise<boolean> {
-        const commission = this._commissionWorker(
-            'set-buffer-range',
-            new Map<string, unknown>([
-                ['moves', moves],
-            ])
-        )
-        try {
-            await commission.promise
-            return true
-        } catch (e) {
-            Log.error(`Repositioning trend input views failed: ${(e as Error)?.message ?? e}.`, SCOPE)
-            return false
-        }
-    }
-
     computeTrend (name: string, range?: number[]) {
         // Cancel any in-flight computation for the same name before starting a new one.
         const prior = this._trendComputations.get(name)
@@ -220,5 +196,29 @@ export default class TrendService extends GenericService implements BiosignalTre
         }
         const commission = this._commissionWorker('setup-worker', new Map(fields))
         return commission.promise as Promise<SetupWorkerResponse>
+    }
+
+    /**
+     * Reposition the worker's input views after the source (reader) service's buffer region has
+     * moved in a memory-manager rearrange. The trend service holds no managed allocation of its
+     * own, so the manager cannot reach it through the managed-services loop — the owning
+     * resource forwards the move here instead.
+     * @param moves - Region moves performed in the rearrange, in 32-bit element indices.
+     * @returns Promise that resolves true when the worker has acknowledged the reposition.
+     */
+    async shiftInputPositions (moves: BufferRangeMove[]): Promise<boolean> {
+        const commission = this._commissionWorker(
+            'set-buffer-range',
+            new Map<string, unknown>([
+                ['moves', moves],
+            ])
+        )
+        try {
+            await commission.promise
+            return true
+        } catch (e) {
+            Log.error(`Repositioning trend input views failed: ${(e as Error)?.message ?? e}.`, SCOPE)
+            return false
+        }
     }
 }

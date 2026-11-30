@@ -281,64 +281,6 @@ export class Epicurrents implements EpicurrentsApp {
 
     // Private methods.
     /**
-     * Is anything open in the viewer that a user would have to find their way back to.
-     *
-     * Read live from the datasets rather than counted, so closing a resource is reflected without a
-     * second piece of bookkeeping to keep in step. A resource that failed to load or has been
-     * destroyed is not something anyone can return to, so neither counts; one still loading does,
-     * since the user set it going and would have to set it going again. A listed resource
-     * is a listing, not something opened, so it counts only once the user has set its load going. A
-     * resource's children are held by it rather than by a dataset, and each counts by the same rules
-     * whatever the state of its parent.
-     */
-    #hasOpenResources () {
-        const isOpen = (resource: DataResource): boolean => {
-            if (!resource.isListed && resource.state !== 'destroyed' && resource.state !== 'error') {
-                return true
-            }
-            return (resource.childResources ?? []).some(isOpen)
-        }
-        for (const dataset of this.#runtime.APP.datasets) {
-            if (dataset.resources.some(context => isOpen(context.resource))) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /**
-     * Note every annotation edit a user makes on `resource`, so leaving the document can be confirmed with them.
-     *
-     * The annotations a recording arrives with are applied with a `'system'` source and an edit in the interface with
-     * a `'user'` one, which is what separates work worth confirming from a file's own contents.
-     */
-    #watchAnnotations (resource: DataResource) {
-        for (const property of ['events', 'labels']) {
-            resource.addEventListener(`property-change:${property}`, (change) => {
-                // An omitted source means `'user'`, so anything but an explicit `'system'` counts — an interface
-                // action that forgets the context should over-warn rather than quietly let the edit go.
-                if ((change as PropertyChangeEvent<unknown>).detail.source !== 'system') {
-                    this.#hasAnnotationChanges = true
-                }
-            }, SCOPE)
-        }
-    }
-
-    /**
-     * Watch the annotations of every resource that enters a dataset.
-     *
-     * The runtime is the funnel every dataset member enters through, so its add event covers
-     * resources added by a host, by a study loader and by a session restore alike. A resource listed
-     * under a parent enters no dataset and does not pass it; `listStudy` watches it where it lists it.
-     */
-    #watchAnnotationChanges () {
-        this.#runtime.addEventListener(DatasetEvents.ADD_RESOURCE, (event) => {
-            const payload = (event as EventWithPayload<DataResource | DatasetResourceContext>).detail.payload
-            this.#watchAnnotations('resource' in payload ? payload.resource : payload)
-        }, SCOPE)
-    }
-
-    /**
      * Read a study with the named importer and create its resource, without adding it anywhere. A failure at any step
      * gives an error resource in its place, so the caller always has something to put in the dataset.
      *
@@ -382,6 +324,32 @@ export class Epicurrents implements EpicurrentsApp {
         } catch (e) {
             failed(e)
         }
+    }
+
+    /**
+     * Is anything open in the viewer that a user would have to find their way back to.
+     *
+     * Read live from the datasets rather than counted, so closing a resource is reflected without a
+     * second piece of bookkeeping to keep in step. A resource that failed to load or has been
+     * destroyed is not something anyone can return to, so neither counts; one still loading does,
+     * since the user set it going and would have to set it going again. A listed resource
+     * is a listing, not something opened, so it counts only once the user has set its load going. A
+     * resource's children are held by it rather than by a dataset, and each counts by the same rules
+     * whatever the state of its parent.
+     */
+    #hasOpenResources () {
+        const isOpen = (resource: DataResource): boolean => {
+            if (!resource.isListed && resource.state !== 'destroyed' && resource.state !== 'error') {
+                return true
+            }
+            return (resource.childResources ?? []).some(isOpen)
+        }
+        for (const dataset of this.#runtime.APP.datasets) {
+            if (dataset.resources.some(context => isOpen(context.resource))) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -482,6 +450,38 @@ export class Epicurrents implements EpicurrentsApp {
             await listing.onLoad(resource)
         } catch (e) {
             Log.error(`The load hook of study ${listing.name} failed.`, SCOPE, e as Error)
+        }
+    }
+
+    /**
+     * Watch the annotations of every resource that enters a dataset.
+     *
+     * The runtime is the funnel every dataset member enters through, so its add event covers
+     * resources added by a host, by a study loader and by a session restore alike. A resource listed
+     * under a parent enters no dataset and does not pass it; `listStudy` watches it where it lists it.
+     */
+    #watchAnnotationChanges () {
+        this.#runtime.addEventListener(DatasetEvents.ADD_RESOURCE, (event) => {
+            const payload = (event as EventWithPayload<DataResource | DatasetResourceContext>).detail.payload
+            this.#watchAnnotations('resource' in payload ? payload.resource : payload)
+        }, SCOPE)
+    }
+
+    /**
+     * Note every annotation edit a user makes on `resource`, so leaving the document can be confirmed with them.
+     *
+     * The annotations a recording arrives with are applied with a `'system'` source and an edit in the interface with
+     * a `'user'` one, which is what separates work worth confirming from a file's own contents.
+     */
+    #watchAnnotations (resource: DataResource) {
+        for (const property of ['events', 'labels']) {
+            resource.addEventListener(`property-change:${property}`, (change) => {
+                // An omitted source means `'user'`, so anything but an explicit `'system'` counts — an interface
+                // action that forgets the context should over-warn rather than quietly let the edit go.
+                if ((change as PropertyChangeEvent<unknown>).detail.source !== 'system') {
+                    this.#hasAnnotationChanges = true
+                }
+            }, SCOPE)
         }
     }
 
