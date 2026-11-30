@@ -40,6 +40,22 @@ Source imports go through the `#`-prefixed `paths` in [tsconfig.json](tsconfig.j
 
 A sibling package runs `epicurrents-build-types` from its own root with its own TypeScript. `--project <tsconfig>` selects the config and `--no-emit` skips `tsc`, for a package that has to add hand-written declarations to the emitted tree before the rewrite. The tool handles declarations only; JavaScript is expected from a bundler that has already resolved the aliases.
 
+## Class member ordering
+
+The family convention, which the builder's `AGENTS.md` also records for every package:
+
+Class members are arranged in five groups, in this order, and sorted alphabetically by name within each group:
+
+1. Protected properties
+2. Constructor
+3. Getters and setters, paired by property name with the getter first
+4. Protected methods
+5. Public methods
+
+Static members come above all five, properties before methods and each kind alphabetical, and a static getter or setter sorts with the static properties. The few public properties a class has follow the protected properties in the first group. A member's group is its modifier, not its name: a method without `protected` belongs with the public methods even when its name starts with an underscore, so a method meant to be internal is declared `protected` rather than only named like one. A file that exports only types and interfaces sorts its declarations alphabetically, with no grouping by kind.
+
+The order is what lets a reader find a member without searching, and it only works while every class keeps it. Place a new member in its group when adding it rather than next to the code that prompted it, and keep a reordering in a commit of its own, since a moved member drowns a behaviour change in the diff.
+
 ---
 
 ## Core concepts
