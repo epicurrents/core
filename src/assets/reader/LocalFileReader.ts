@@ -9,12 +9,12 @@ import { type FileReader } from '#root/src/types/reader'
 import MixedFileSystemItem from './filesystem/MixedFileSystemItem'
 
 export default class LocalFileReader implements FileReader {
-    private readDirectoryItems = async (
+    private async readDirectoryItems (
         name: string,
         path: string,
         reader: FileSystemDirectoryReader | null,
         items?: DataTransferItemList
-    ): Promise<MixedFileSystemItem> => {
+    ): Promise<MixedFileSystemItem> {
         // The directory item that we'll return in the end (single files are handled separately).
         const dir = new MixedFileSystemItem(name, path, 'directory')
         // At least Chrome may not return the entire list at once (max 100 entires)

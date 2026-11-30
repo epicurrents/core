@@ -162,128 +162,8 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         return Math.ceil(dataLength/dataUnitDuration - 1e-6)*dataUnitDuration
     }
 
-    /**
-     * Wait for the master data buffer to be unlocked.
-     * @returns true once the buffer is available, false if timed out.
-     */
-    protected _awaitBufferLock = () => {
-        if (!this._bufferLock) {
-            return true
-        }
-        const totalRetries = 5
-        let retriesLeft = totalRetries
-        while (retriesLeft) {
-            const lockState = Atomics.wait(
-                this._bufferLock,
-                BiosignalMutex.MASTER_LOCK_POS,
-                BiosignalMutex.MASTER_LOCK_VALUE,
-                BiosignalMutex.MASTER_LOCK_TIMEOUT
-            )
-            if (lockState === 'not-equal') {
-                return true
-            } else if (lockState === 'timed-out') {
-                Log.warn(`Master buffer lock timed out.`, SCOPE)
-                return false
-            } else {
-                Log.debug(
-                    `Waiting for master buffer lock to open, retry ${totalRetries - retriesLeft + 1}/${totalRetries}.`,
-                    SCOPE
-                )
-            }
-            retriesLeft--
-        }
-        return false
-    }
     /** Master lock of the buffer holding this mutex. */
     protected _bufferLock = null as Int32Array | null
-    /**
-     * Increment the window-epoch counter by one. Never called bare from mutation code — always
-     * through {@link _withWindowEpochBracket}, which guarantees the increments come in pairs
-     * even when the mutation throws. An unpaired increment inverts the counter's parity
-     * permanently (odd stays odd through every later pair), which reads as "mid-mutation
-     * forever" to every consumer.
-     */
-    protected _bumpWindowEpoch = () => {
-        // The meta view is always constructed as an Int32Array; its declared type is the
-        // wider TypedNumberArray union, which Atomics operations reject.
-        const view = this._outputMeta.view as Int32Array | null
-        if (!view) {
-            return
-        }
-        Atomics.add(view, BiosignalMutex.WINDOW_EPOCH_POS, 1)
-        Atomics.notify(view, BiosignalMutex.WINDOW_EPOCH_POS)
-    }
-    /**
-     * Get up-to-date signal data, anchored at the window start (see {@link _windowAnchoredSamples}).
-     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
-     */
-    protected _getSignals = async (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT) => {
-        const sigs = [] as Float32Array[]
-        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
-            const dataViews = scope === IOMutex.MUTEX_SCOPE.INPUT
-                              ? this._inputDataViews
-                              : (this._outputData?.arrays || []).map(a => a.view)
-            for (let i=0; i<dataViews.length; i++) {
-                // Get the updated signal data end
-                const updatedEndPos = (await this._getDataFieldValue(
-                                          scope, i, BiosignalMutex.SIGNAL_UPDATED_END_NAME
-                                      ) || [NUMERIC_ERROR_VALUE])[0]
-                if (updatedEndPos === NUMERIC_ERROR_VALUE) {
-                    Log.warn(`Could not verify input signals; updated range end was not found.`, SCOPE)
-                }
-                sigs.push(this._windowAnchoredSamples(dataViews[i] as Float32Array, updatedEndPos))
-            }
-        })
-        return sigs
-    }
-    /**
-     * Get the sampling rate for a buffered signal.
-     * @param index - Index of the signal in signalViews.
-     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
-     * @returns Sampling rate or 0 on error.
-     */
-    protected _signalSamplingRate = async (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<number> => {
-        const samplingRate = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
-            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
-                                          ? this._inputDataViews
-                                          : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
-            if (index < 0 || index >= signalViews.length) {
-                Log.error(`Cannot read signal sampling rate with an out of bound index ${index} ` +
-                          `(${signalViews.length} signals buffered).`, SCOPE)
-                return 0
-            }
-            return signalViews[index][BiosignalMutex.SIGNAL_SAMPLING_RATE_POS]
-        })
-        return samplingRate
-    }
-    /**
-     * Get the range of updated values for a buffered signal.
-     * @param index - Index of the signal in signalViews.
-     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
-     * @returns Range as [start, end] or empty array on error.
-     */
-    protected _signalUpdatedRange = async (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<Float32Array[]> => {
-        const range = [] as Float32Array[]
-        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
-            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
-                                        ? this._inputDataViews as Float32Array[]
-                                        : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
-            if (index < 0 || index >= signalViews.length) {
-                Log.error(`Cannot read updated signal range with an out of bound index ${index} ` +
-                          `(${signalViews.length} signals buffered).`, SCOPE)
-                return
-            }
-            range.push(signalViews[index].subarray(
-                BiosignalMutex.SIGNAL_UPDATED_START_POS,
-                BiosignalMutex.SIGNAL_UPDATED_START_POS + BiosignalMutex.SIGNAL_UPDATED_START_LENGTH
-            ))
-            range.push(signalViews[index].subarray(
-                BiosignalMutex.SIGNAL_UPDATED_END_POS,
-                BiosignalMutex.SIGNAL_UPDATED_END_POS + BiosignalMutex.SIGNAL_UPDATED_END_LENGTH
-            ))
-        })
-        return range
-    }
 
     /**
      * Instantiate a shared memory mutex for biosignal data. All parameters are immutable after initialiation.
@@ -670,6 +550,57 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     /////////////////////////////////////////////////////////////////////////
 
     /**
+     * Wait for the master data buffer to be unlocked.
+     * @returns true once the buffer is available, false if timed out.
+     */
+    protected _awaitBufferLock () {
+        if (!this._bufferLock) {
+            return true
+        }
+        const totalRetries = 5
+        let retriesLeft = totalRetries
+        while (retriesLeft) {
+            const lockState = Atomics.wait(
+                this._bufferLock,
+                BiosignalMutex.MASTER_LOCK_POS,
+                BiosignalMutex.MASTER_LOCK_VALUE,
+                BiosignalMutex.MASTER_LOCK_TIMEOUT
+            )
+            if (lockState === 'not-equal') {
+                return true
+            } else if (lockState === 'timed-out') {
+                Log.warn(`Master buffer lock timed out.`, SCOPE)
+                return false
+            } else {
+                Log.debug(
+                    `Waiting for master buffer lock to open, retry ${totalRetries - retriesLeft + 1}/${totalRetries}.`,
+                    SCOPE
+                )
+            }
+            retriesLeft--
+        }
+        return false
+    }
+
+    /**
+     * Increment the window-epoch counter by one. Never called bare from mutation code — always
+     * through {@link _withWindowEpochBracket}, which guarantees the increments come in pairs
+     * even when the mutation throws. An unpaired increment inverts the counter's parity
+     * permanently (odd stays odd through every later pair), which reads as "mid-mutation
+     * forever" to every consumer.
+     */
+    protected _bumpWindowEpoch () {
+        // The meta view is always constructed as an Int32Array; its declared type is the
+        // wider TypedNumberArray union, which Atomics operations reject.
+        const view = this._outputMeta.view as Int32Array | null
+        if (!view) {
+            return
+        }
+        Atomics.add(view, BiosignalMutex.WINDOW_EPOCH_POS, 1)
+        Atomics.notify(view, BiosignalMutex.WINDOW_EPOCH_POS)
+    }
+
+    /**
      * Get the amount of memory (in seconds of signal range) allocated to the signal data.
      * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
      */
@@ -733,6 +664,30 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     }
 
     /**
+     * Get up-to-date signal data, anchored at the window start (see {@link _windowAnchoredSamples}).
+     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
+     */
+    protected async _getSignals (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT) {
+        const sigs = [] as Float32Array[]
+        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
+            const dataViews = scope === IOMutex.MUTEX_SCOPE.INPUT
+                              ? this._inputDataViews
+                              : (this._outputData?.arrays || []).map(a => a.view)
+            for (let i=0; i<dataViews.length; i++) {
+                // Get the updated signal data end
+                const updatedEndPos = (await this._getDataFieldValue(
+                                          scope, i, BiosignalMutex.SIGNAL_UPDATED_END_NAME
+                                      ) || [NUMERIC_ERROR_VALUE])[0]
+                if (updatedEndPos === NUMERIC_ERROR_VALUE) {
+                    Log.warn(`Could not verify input signals; updated range end was not found.`, SCOPE)
+                }
+                sigs.push(this._windowAnchoredSamples(dataViews[i] as Float32Array, updatedEndPos))
+            }
+        })
+        return sigs
+    }
+
+    /**
      * Get the entire data arrays holding both signal properties and data.
      * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
      */
@@ -744,6 +699,55 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
                                   : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
         })
         return dataViews
+    }
+
+    /**
+     * Get the sampling rate for a buffered signal.
+     * @param index - Index of the signal in signalViews.
+     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
+     * @returns Sampling rate or 0 on error.
+     */
+    protected async _signalSamplingRate (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<number> {
+        const samplingRate = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
+            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
+                                          ? this._inputDataViews
+                                          : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
+            if (index < 0 || index >= signalViews.length) {
+                Log.error(`Cannot read signal sampling rate with an out of bound index ${index} ` +
+                          `(${signalViews.length} signals buffered).`, SCOPE)
+                return 0
+            }
+            return signalViews[index][BiosignalMutex.SIGNAL_SAMPLING_RATE_POS]
+        })
+        return samplingRate
+    }
+    /**
+     * Get the range of updated values for a buffered signal.
+     * @param index - Index of the signal in signalViews.
+     * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
+     * @returns Range as [start, end] or empty array on error.
+     */
+    protected async _signalUpdatedRange (index: number, scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT): Promise<Float32Array[]> {
+        const range = [] as Float32Array[]
+        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
+            const signalViews = scope === IOMutex.MUTEX_SCOPE.INPUT
+                                        ? this._inputDataViews as Float32Array[]
+                                        : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
+            if (index < 0 || index >= signalViews.length) {
+                Log.error(`Cannot read updated signal range with an out of bound index ${index} ` +
+                          `(${signalViews.length} signals buffered).`, SCOPE)
+                return
+            }
+            range.push(signalViews[index].subarray(
+                BiosignalMutex.SIGNAL_UPDATED_START_POS,
+                BiosignalMutex.SIGNAL_UPDATED_START_POS + BiosignalMutex.SIGNAL_UPDATED_START_LENGTH
+            ))
+            range.push(signalViews[index].subarray(
+                BiosignalMutex.SIGNAL_UPDATED_END_POS,
+                BiosignalMutex.SIGNAL_UPDATED_END_POS + BiosignalMutex.SIGNAL_UPDATED_END_LENGTH
+            ))
+        })
+        return range
     }
 
     /**
