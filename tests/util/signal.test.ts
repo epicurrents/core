@@ -149,6 +149,59 @@ describe('Signal utilities', () => {
             expect(Array.from(partA.signals[0].data)).toEqual([1, 2, 3, 4, 5, 11, 12, 13, 14, 15])
         })
 
+        // A part that begins before the existing one arrives whenever a cache is filled out of order, as it is when
+        // a recording opened past its start loads the part at the view first. Each sample must stay at its own time.
+        describe('a new part that begins before the existing one', () => {
+            /** A part over `[start, end)` at 1 Hz whose samples are their own times plus `offset`. */
+            const part = (start: number, end: number, offset = 0) => ({
+                start,
+                end,
+                signals: [{
+                    data: Float32Array.from({ length: end - start }, (_, i) => start + i + offset),
+                    samplingRate: 1,
+                }],
+            })
+
+            it('prepends an adjacent part', () => {
+                const partA = part(5, 10)
+                expect(combineSignalParts(partA, part(0, 5))).toBe(true)
+                expect(partA.start).toBe(0)
+                expect(partA.end).toBe(10)
+                expect(Array.from(partA.signals[0].data)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+            })
+
+            it('prepends an overlapping part, which supplies the overlapping samples', () => {
+                const partA = part(5, 10)
+                expect(combineSignalParts(partA, part(0, 7, 100))).toBe(true)
+                expect(partA.start).toBe(0)
+                expect(partA.end).toBe(10)
+                expect(Array.from(partA.signals[0].data)).toEqual([100, 101, 102, 103, 104, 105, 106, 7, 8, 9])
+            })
+
+            it('trims by the overlap rather than by the distance between the starts', () => {
+                // Starts 5 s apart, overlapping by 2 s: trimming by the distance would drop 8 and 9 as well.
+                const partA = part(10, 20)
+                expect(combineSignalParts(partA, part(5, 12, 100))).toBe(true)
+                expect(partA.start).toBe(5)
+                expect(partA.end).toBe(20)
+                expect(partA.signals[0].data.length).toBe(15)
+                expect(Array.from(partA.signals[0].data.slice(5, 9))).toEqual([110, 111, 12, 13])
+            })
+
+            it('prepends in shape mode as well', () => {
+                const partA = part(5, 10)
+                expect(combineSignalParts(partA, part(0, 5), 'shape')).toBe(true)
+                expect(Array.from(partA.signals[0].data)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+            })
+
+            it('still refuses a part that ends before the existing one begins', () => {
+                const partA = part(5, 10)
+                expect(combineSignalParts(partA, part(0, 3))).toBe(false)
+                expect(partA.start).toBe(5)
+                expect(Array.from(partA.signals[0].data)).toEqual([5, 6, 7, 8, 9])
+            })
+        })
+
         it('should insert contained signal parts', () => {
             const partA = {
                 start: 0,

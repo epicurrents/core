@@ -630,8 +630,8 @@ export const combineSignalParts = (
                     partB.signals[i].data,
                     Math.floor((partB.start - partA.start)*partA.signals[i].samplingRate)
                 )
-            } else if (partA.end >= partB.start) {
-                // New part extends partA at the end.
+            } else if (partB.start >= partA.start) {
+                // New part extends partA at the end: keep partA up to where partB begins.
                 partA.signals[i].data = concatTypedNumberArrays(
                     partA.signals[i].data.slice(
                         0,
@@ -640,11 +640,12 @@ export const combineSignalParts = (
                     partB.signals[i].data
                 )
             } else {
-                // New part extends partA at the start.
+                // New part extends partA at the start: keep partA from where partB ends. The parts are consecutive
+                // or overlapping here, so the overlap is never negative.
                 partA.signals[i].data = concatTypedNumberArrays(
                     partB.signals[i].data,
                     partA.signals[i].data.slice(
-                        Math.floor((partA.start - partB.start)*partA.signals[i].samplingRate)
+                        Math.floor((partB.end - partA.start)*partA.signals[i].samplingRate)
                     )
                 )
             }
