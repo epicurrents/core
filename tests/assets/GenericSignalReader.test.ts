@@ -204,6 +204,61 @@ describe('GenericSignalReader', () => {
             const result = await reader._readAndCachePart(200)
             expect(result).toBe(-1)
         })
+
+        // A deep link loads the part at the view before the fill from the recording start, so after the fill's first
+        // chunk the cache's updated range spans that chunk, the view part and the gap between them. A forward fill
+        // that continued from the updated range end would never load the gap, and would stop altogether once the
+        // view part reached the cache end.
+        describe('a forward fill after a part written ahead of it', () => {
+            const SR = 1
+            /** Reader whose cache reports `hull` seconds as updated, reading 10 s chunks of a 100 s recording. */
+            const makeReader = (hull: [number, number]) => {
+                const reader = new TestSignalReader()
+                reader.testDataUnitDuration = 1
+                reader.testDataUnitCount = 100
+                // A tenth of the mocked 1 MiB chunk size, so one chunk is ten data units.
+                reader.testDataUnitSize = 104857
+                reader.testTotalRecordingLength = 100
+                reader.testTotalDataLength = 100
+                ;(reader as any)._fallbackCache = {
+                    outputRangeStart: Promise.resolve(0),
+                    outputRangeEnd: Promise.resolve(100),
+                    outputSignalUpdatedRanges: [Promise.resolve({ start: hull[0]*SR, end: hull[1]*SR })],
+                    outputSignalSamplingRates: [Promise.resolve(SR)],
+                    insertSignals: vi.fn().mockResolvedValue(undefined),
+                    releaseBuffers: vi.fn(),
+                }
+                vi.spyOn(reader as any, '_readSignalPart').mockImplementation(async (...args: unknown[]) => ({
+                    start: args[0], end: args[1], signals: [{ data: new Float32Array(10), samplingRate: SR }],
+                }))
+                vi.spyOn(reader as any, '_finaliseSignalPart').mockImplementation(() => {})
+                return reader
+            }
+            const forwardProcess = () => ({
+                continue: true,
+                direction: GenericSignalReader.READ_DIRECTION_FORWARD,
+                start: 0,
+                end: 0,
+                inFlightRead: null,
+                signals: [],
+                target: { start: 0, end: 100, signals: [] },
+            })
+
+            it('continues from the end of the chunk it read, not from the end of the updated range', async () => {
+                const reader = makeReader([0, 60])
+                expect(await reader._readAndCachePart(0, forwardProcess() as any)).toBe(10)
+            })
+
+            it('does not stop when only the part written ahead reached the cache end', async () => {
+                const reader = makeReader([0, 100])
+                expect(await reader._readAndCachePart(0, forwardProcess() as any)).toBe(10)
+            })
+
+            it('stops once its own chunk reaches the cache end', async () => {
+                const reader = makeReader([0, 100])
+                expect(await reader._readAndCachePart(90, forwardProcess() as any)).toBe(-1)
+            })
+        })
     })
 
     describe('_readPartFromFile', () => {

@@ -699,7 +699,21 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     }
 
     /**
-     * Get up-to-date signal data.
+     * The samples of one channel view a reader may index, from the window start up to the updated range end. Index 0
+     * is always the first sample of the window, which is how every consumer positions a time in the returned array;
+     * samples before the updated range start have not been written and read as zero. Starting the array at the
+     * updated range start instead shifts every read by that start whenever a part was written ahead of the window's
+     * beginning, as a view part loaded before the fill reaches it is.
+     * @param view - A channel's data view, its meta fields included.
+     * @param updatedEnd - The channel's updated range end, in samples from the window start.
+     */
+    protected _windowAnchoredSamples (view: Float32Array, updatedEnd: number) {
+        // The empty sentinel and the error value are both negative, and neither has any samples to read.
+        return view.subarray(this._outputDataFieldsLen, this._outputDataFieldsLen + Math.max(updatedEnd, 0))
+    }
+
+    /**
+     * Get up-to-date signal data, anchored at the window start (see {@link _windowAnchoredSamples}).
      * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
      */
     protected _getSignals = async (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT) => {
@@ -709,13 +723,6 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
                               ? this._inputDataViews
                               : (this._outputData?.arrays || []).map(a => a.view)
             for (let i=0; i<dataViews.length; i++) {
-                // Get the updated signal data start
-                const updatedStartPos = (await this._getDataFieldValue(
-                                            scope, i, BiosignalMutex.SIGNAL_UPDATED_START_NAME
-                                        ) || [NUMERIC_ERROR_VALUE])[0]
-                if (updatedStartPos === NUMERIC_ERROR_VALUE) {
-                    Log.warn(`Could not verify input signals; updated range start was not found.`, SCOPE)
-                }
                 // Get the updated signal data end
                 const updatedEndPos = (await this._getDataFieldValue(
                                           scope, i, BiosignalMutex.SIGNAL_UPDATED_END_NAME
@@ -723,10 +730,7 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
                 if (updatedEndPos === NUMERIC_ERROR_VALUE) {
                     Log.warn(`Could not verify input signals; updated range end was not found.`, SCOPE)
                 }
-                sigs.push((dataViews[i] as Float32Array).subarray(
-                    updatedStartPos + this._outputDataFieldsLen,
-                    updatedEndPos + this._outputDataFieldsLen,
-                ))
+                sigs.push(this._windowAnchoredSamples(dataViews[i] as Float32Array, updatedEndPos))
             }
         })
         return sigs
@@ -951,9 +955,9 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
 
     /**
      * Lock-free synchronous version of the `inputSignals` getter for epoch-validated read
-     * sections: returns each input channel's updated-range subarray without taking the lock.
-     * The returned arrays are live views into the shared buffer — anything computed from them
-     * is only trustworthy if the window epoch reads unchanged across the whole computation.
+     * sections: returns each input channel's window-anchored samples (see {@link _windowAnchoredSamples}) without
+     * taking the lock. The returned arrays are live views into the shared buffer — anything computed from them is
+     * only trustworthy if the window epoch reads unchanged across the whole computation.
      */
     inputSignalsSync (): Float32Array[] | null {
         if (!this._inputDataViews.length) {
@@ -962,12 +966,7 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         const sigs = [] as Float32Array[]
         for (let i=0; i<this._inputDataViews.length; i++) {
             const view = this._inputDataViews[i] as unknown as Float32Array
-            const updatedStart = view[BiosignalMutex.SIGNAL_UPDATED_START_POS]
-            const updatedEnd = view[BiosignalMutex.SIGNAL_UPDATED_END_POS]
-            sigs.push(view.subarray(
-                updatedStart + this._outputDataFieldsLen,
-                updatedEnd + this._outputDataFieldsLen,
-            ))
+            sigs.push(this._windowAnchoredSamples(view, view[BiosignalMutex.SIGNAL_UPDATED_END_POS]))
         }
         return sigs
     }

@@ -324,18 +324,24 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
                     })
                 }
                 this._notifyDataWaiters(progressStart, progressEnd)
-                // Now, there's a chance the signal cache already contained a part of the signal, so adjust next record
-                // accordingly.
+                // A forward read continues where this chunk ended, which `nextRecord` already holds. The updated range
+                // cannot say where to go instead: it spans every part written so far, so after a part written ahead of
+                // this one (the view part a deep link loads before the fill reaches it) it also spans the gap between
+                // the two, and continuing from its end leaves that gap unloaded for good while the cache status
+                // reports it as loaded. The cost is reading the part written ahead once more when the fill reaches it.
+                const forward = !process || process.direction === GenericSignalReader.READ_DIRECTION_FORWARD
                 if (
-                    !process || process.direction === GenericSignalReader.READ_DIRECTION_FORWARD ||
                     // Either first load or loaded preceding part previously, now load the following part.
-                    (process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING && process.start >= start)
+                    !forward && process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING
+                    && process.start >= start
                 ) {
                     nextRecord = this._timeToDataUnitEnd(updated.end)
                 } else if (
-                    process.direction === GenericSignalReader.READ_DIRECTION_BACKWARD ||
-                    // We loaded a following part previously, so load a preceding part next.
-                    (process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING && process.start < start)
+                    !forward && (
+                        process.direction === GenericSignalReader.READ_DIRECTION_BACKWARD ||
+                        // We loaded a following part previously, so load a preceding part next.
+                        (process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING && process.start < start)
+                    )
                 ) {
                     if (start === 0) {
                         // Start of recording was loaded.
@@ -356,9 +362,10 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
                         return NUMERIC_ERROR_VALUE
                     }
                 }
-                // A data unit can overflow the available cache size, so check we haven't reached cache end.
+                // A data unit can overflow the available cache size, so check we haven't reached cache end. A forward
+                // read asks whether this chunk reached it, for the reason above.
                 const cacheEnd = await this._cache.outputRangeEnd
-                if (cacheEnd && updated.end === cacheEnd) {
+                if (cacheEnd && (forward ? newSignals.end >= cacheEnd : updated.end === cacheEnd)) {
                     nextRecord = -1
                 }
             }

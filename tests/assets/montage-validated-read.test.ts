@@ -26,7 +26,12 @@ const SETTINGS = {
     showMissingChannels: false,
 } as unknown as ConstructorParameters<typeof MontageProcessor>[0]
 
-const buildPair = async () => {
+/**
+ * A writer mutex and a montage processor reading it, the window holding a ramp so derived values identify their
+ * sample positions.
+ * @param written - Parts of the ramp written, in order, as `[start, end]` seconds; the whole window by default.
+ */
+const buildPair = async (written: [number, number][] = [[0, DATA_LENGTH]]) => {
     const sab = new SharedArrayBuffer(4096*4)
     const writer = new BiosignalMutex()
     await writer.initSignalBuffers(
@@ -35,12 +40,15 @@ const buildPair = async () => {
         sab,
         1
     )
-    // Fill the window with a ramp so derived values identify their sample positions.
     const ramp = new Float32Array(DATA_LENGTH*SR)
     for (let i = 0; i < ramp.length; i++) {
         ramp[i] = i
     }
-    await writer.insertSignals({ start: 0, end: DATA_LENGTH, signals: [{ data: ramp, samplingRate: SR }] })
+    for (const [start, end] of written) {
+        await writer.insertSignals({
+            start, end, signals: [{ data: ramp.slice(start*SR, end*SR), samplingRate: SR }],
+        })
+    }
     const processor = new MontageProcessor(SETTINGS, () => {})
     const consumer = new BiosignalMutex({ coupledProps: writer.propertiesForCoupling, inputOnly: true })
     const raw = processor as unknown as Record<string, unknown>
@@ -95,5 +103,39 @@ describe('Montage locked input read', () => {
         expect(part.start).toBe(5)
         expect(part.end).toBe(10)
         expect(part.signals[0].data.length).toBe(0)
+    })
+})
+
+// A deep link loads the part at the view before the fill from the recording start reaches it, so the window holds a
+// part that does not begin at its start. Every reader indexes the window from its start; an array beginning at the
+// first written sample instead shifts each read by that sample's position, and the view shows the wrong time until
+// the fill writes the window start.
+describe('A part written ahead of the window start', () => {
+    test('derives the samples of the view before the window start is written', async () => {
+        const { processor } = await buildPair([[8, DATA_LENGTH]])
+        const part = await processor.calculateSignalsForPart(8, 13, false) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(5*SR)
+        expect(part.signals[0].data[0]).toBe(8*SR)
+        expect(part.signals[0].data[5*SR - 1]).toBe(13*SR - 1)
+    })
+    test('derives the view when it lies past the end of the first written part', async () => {
+        const { processor } = await buildPair([[20, 25]])
+        const part = await processor.calculateSignalsForPart(20, 25, false) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(5*SR)
+        expect(part.signals[0].data[0]).toBe(20*SR)
+    })
+    test('derives the same samples once the fill has written the window start', async () => {
+        const { processor } = await buildPair([[8, DATA_LENGTH], [0, 5]])
+        const part = await processor.calculateSignalsForPart(8, 13, false) as SignalCachePart
+        expect(part.signals[0].data[0]).toBe(8*SR)
+    })
+    test('serves the writer side from the window start as well', async () => {
+        const { writer } = await buildPair([[8, DATA_LENGTH]])
+        const cached = await writer.asCachePart()
+        expect(cached.start).toBe(0)
+        expect(cached.signals[0].data.length).toBe(DATA_LENGTH*SR)
+        expect(cached.signals[0].data[8*SR]).toBe(8*SR)
+        // Nothing has been written before the part, so the samples there read as zero.
+        expect(cached.signals[0].data[8*SR - 1]).toBe(0)
     })
 })
