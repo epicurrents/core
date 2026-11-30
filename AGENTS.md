@@ -191,7 +191,7 @@ Key properties:
 - `_montages[]` — list of available montages (one active at a time)
 - `_activeMontage` — signals routed through this if set; `null` = raw signals displayed
 - `visibleChannels` → `activeMontage.channels` (filtered) if montage active, else `_channels` (source)
-- `signalCacheStatus: [start, end]` — tracks what portion of recording is loaded
+- `signalCacheStatus: [start, end]` — a loaded run of the recording: all of it while the cache fills in order, otherwise the run around the view (or the run the fill is extending); the full-load reader keeps the runs in `_loadedParts` and never reports the mutex's updated range, which spans gaps
 
 Setting `activeMontage` stops prior montage signal caching, updates filters, and relays channel change events to resource listeners. All filter mutations (`setHighpassFilter` etc.) are async — they await `activeMontage.updateFilters()` which sends a commission to the montage worker.
 

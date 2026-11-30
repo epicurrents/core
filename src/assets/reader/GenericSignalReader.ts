@@ -127,6 +127,13 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     /** Is the mutex fully setup and ready. */
     protected _isMutexReady = false
     /**
+     * The parts the full-load path has written into the cache, in cache time, sorted and with touching parts merged.
+     * The mutex's updated range is the span of everything written, so after a part written ahead of the sequential
+     * fill it also spans the gap between the two; this list is what tells a loaded range from a spanned one. The
+     * rolling window keeps its residency in {@link _dataBlocks} instead and leaves this empty.
+     */
+    protected _loadedParts = [] as [number, number][]
+    /**
      * Maximum number of contiguous data blocks that the signal cache can hold at once.
      *
      * Set during {@link _buildDataBlocks} based on the per-channel sample rate, the configured
@@ -176,6 +183,11 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
      * {@link _buildDataBlocks}. The full-cache path is used when this is false.
      */
     protected _useRolling = false
+    /**
+     * The view position, in recording time, that {@link cacheSignals} was last called with. The full-load path
+     * reports the loaded run around it as its cache range.
+     */
+    protected _viewAnchor = 0
     /**
      * Generation counter for view-stream {@link requestSignals} calls. Each call increments it;
      * a call that observes a newer generation after any await returns `superseded` instead of
@@ -307,11 +319,14 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
                     Log.error(`Inserting new signals to cache failed.`, SCOPE)
                     return NUMERIC_ERROR_VALUE
                 }
-                // Report signal cache progress and send new event and interruption information.
-                // The range converts to recording time: `signalCacheStatus` consumers (the
-                // navigator's cache display, view-coverage checks) compare against recording-time
-                // view positions, and the awaited-data range below arrives in recording time too.
-                const [progressStart, progressEnd] = this._cacheRangeToRecordingRange(updated.start, updated.end)
+                this._addLoadedPart(newSignals.start, newSignals.end)
+                // Report signal cache progress and send new event and interruption information. The range is the loaded
+                // run around the view rather than the updated range, which spans any gap between parts written out of
+                // order. It converts to recording time: `signalCacheStatus` consumers (the navigator's cache display,
+                // view-coverage checks) compare against recording-time view positions.
+                const [progressStart, progressEnd] = this._cacheRangeToRecordingRange(
+                    ...this._reportedLoadedRun(newSignals.start)
+                )
                 if (this._updateCallback) {
                     this._updateCallback({
                         action: 'cache-signals',
@@ -323,7 +338,9 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
                         success: true,
                     })
                 }
-                this._notifyDataWaiters(progressStart, progressEnd)
+                for (const [runStart, runEnd] of this._loadedParts) {
+                    this._notifyDataWaiters(...this._cacheRangeToRecordingRange(runStart, runEnd))
+                }
                 // A forward read continues where this chunk ended, which `nextRecord` already holds. The updated range
                 // cannot say where to go instead: it spans every part written so far, so after a part written ahead of
                 // this one (the view part a deep link loads before the fill reaches it) it also spans the gap between
@@ -759,6 +776,7 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         const totalSignalDataSize = this._dataUnitSize*this._dataUnitCount*unitConversionFactor
         // Get an array of parts that are in the process of being cached.
         const cacheTargets = this._cacheProcesses.map(proc => proc.target)
+        this._viewAnchor = startFrom
         // If we're at the start of the recording and can cache it entirely, just do that.
         if (this.SETTINGS.app.maxLoadCacheSize >= totalSignalDataSize) {
             Log.debug(`Loading the whole recording to cache.`, SCOPE)
@@ -920,6 +938,7 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         // needed downstream.
         await Promise.all(this._cacheProcesses.map(p => p.inFlightRead ?? Promise.resolve()))
         this._cacheProcesses.length = 0
+        this._loadedParts.length = 0
         // The same guarantee for the rolling-window path, which runs through the op queue and has
         // no cache process to await. `supersedeAll` fires the in-flight op's abort signal and
         // returns immediately; the signal only reaches that op's fetch, so a load already past it
@@ -989,13 +1008,7 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
                 return null
             }
         }
-        if (
-            (
-                (loadedSignals.start > range[0] && loadedSignals.start > 0) ||
-                (loadedSignals.end < range[1] && loadedSignals.end < this._totalRecordingLength)
-            ) &&
-            this._cacheProcesses.length
-        ) {
+        if (this._cacheProcesses.length && !this._isRangeLoaded(range)) {
             Log.debug(
                 `Requested signals have not been loaded yet, waiting for ${
                     (GenericSignalReader.AWAIT_DATA_TIMEOUT/1000)
@@ -1479,6 +1492,69 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             listener()
         }
         return true
+    }
+
+    /**
+     * Record a part the full-load path has written, merging it with the parts it overlaps or touches.
+     * @param start - Start of the part in cache time.
+     * @param end - End of the part in cache time.
+     */
+    protected _addLoadedPart (start: number, end: number) {
+        if (!(end > start)) {
+            return
+        }
+        // Part bounds are products of record indices and the unit duration, so two parts that meet can disagree in
+        // the last bits.
+        const tolerance = 1e-6
+        const merged = [] as [number, number][]
+        let part: [number, number] = [start, end]
+        for (const loaded of this._loadedParts) {
+            if (loaded[1] < part[0] - tolerance || loaded[0] > part[1] + tolerance) {
+                merged.push(loaded)
+            } else {
+                part = [Math.min(part[0], loaded[0]), Math.max(part[1], loaded[1])]
+            }
+        }
+        merged.push(part)
+        merged.sort((a, b) => a[0] - b[0])
+        this._loadedParts = merged
+    }
+
+    /**
+     * Whether the full-load path has loaded `range` (recording time) whole; a range running past the end of the data
+     * counts as loaded when a loaded run reaches the end.
+     * @param range - The range to test.
+     */
+    protected _isRangeLoaded (range: number[]) {
+        // The conversion refuses a time outside the recording, which a view can extend past at either edge.
+        const clamp = (time: number) => Math.max(0, Math.min(time, this._totalRecordingLength))
+        const start = this._recordingTimeToCacheTime(clamp(range[0]))
+        const end = this._recordingTimeToCacheTime(clamp(range[1]))
+        if (start === NUMERIC_ERROR_VALUE || end === NUMERIC_ERROR_VALUE) {
+            return false
+        }
+        const tolerance = 1e-6
+        return this._loadedParts.some(([runStart, runEnd]) =>
+            runStart <= start + tolerance && (runEnd >= end - tolerance || runEnd >= this._totalDataLength - tolerance)
+        )
+    }
+
+    /**
+     * The loaded run to report as the cache range, in cache time: the run holding the view position, or the run at
+     * `latest` when the view lies in none. A view in a gap is shown the run the fill is extending, which moves with
+     * every part it reads, and a view inside a run is not shown a part loaded elsewhere, which changes nothing it
+     * draws.
+     * @param latest - Cache-time position inside the part written last.
+     */
+    protected _reportedLoadedRun (latest: number): [number, number] {
+        const runAt = (time: number) => this._loadedParts.find(([runStart, runEnd]) =>
+            runStart <= time && (time < runEnd || runEnd >= this._totalDataLength)
+        )
+        const anchor = this._recordingTimeToCacheTime(
+            Math.max(0, Math.min(this._viewAnchor, this._totalRecordingLength))
+        )
+        const run = (anchor !== NUMERIC_ERROR_VALUE && runAt(anchor)) || runAt(latest)
+        return run ? [run[0], run[1]] : [latest, latest]
     }
 
     /**
@@ -1999,8 +2075,10 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             // at load, and `requestSignals` serves whatever the cache holds — which, after the
             // invalidation above, is nothing, so every channel reads as flat. Start the pass again
             // rather than awaiting it, since it reports progress the same way the initial load does
-            // and the view redraws as the corrected samples land.
-            this.cacheSignals().catch(() => {
+            // and the view redraws as the corrected samples land. The pass starts from the view, and what it reports
+            // as loaded starts from nothing, like the cache does.
+            this._loadedParts.length = 0
+            this.cacheSignals(this._viewAnchor).catch(() => {
                 Log.error(`Re-caching signals after a polarity change failed.`, SCOPE)
             })
         }

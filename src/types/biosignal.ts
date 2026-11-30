@@ -1521,7 +1521,11 @@ export interface BiosignalResource extends DataResource {
     sensitivity: number
     /** Setup describing the signals in the source data. */
     setup: BiosignalSetup | null
-    /** Range of cached signals as [start (inclusive), end (exclusive)]. */
+    /**
+     * Range of cached signals as [start (inclusive), end (exclusive)], in recording time. Every sample in it is
+     * loaded. While the cache fills out of order it is the loaded run around the view, or the run the fill is
+     * extending when the view lies in none, so other loaded parts can lie outside it.
+     */
     signalCacheStatus: number[]
     /** Trends registered on this recording, keyed by trend name. */
     trends: { [name: string]: BiosignalTrend }

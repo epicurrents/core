@@ -258,6 +258,86 @@ describe('GenericSignalReader', () => {
                 const reader = makeReader([0, 100])
                 expect(await reader._readAndCachePart(90, forwardProcess() as any)).toBe(-1)
             })
+
+            describe('the cache range it reports after parts written out of order', () => {
+                /** Reader as above, recording every range it reports; the view sits at `view`. */
+                const makeReportingReader = (view: number) => {
+                    const reader = makeReader([0, 100])
+                    const ranges = [] as number[][]
+                    reader.setUpdateCallback((update) => {
+                        ranges.push(update.range as number[])
+                    })
+                    ;(reader as any)._viewAnchor = view
+                    return { reader, ranges }
+                }
+
+                it('reports the run around the view while the fill loads before it', async () => {
+                    const { reader, ranges } = makeReportingReader(50)
+                    await reader._readAndCachePart(50)
+                    await reader._readAndCachePart(0, forwardProcess() as any)
+                    expect(ranges).toEqual([[50, 60], [50, 60]])
+                })
+
+                it('reports the joined run once the fill reaches the part at the view', async () => {
+                    const { reader, ranges } = makeReportingReader(50)
+                    await reader._readAndCachePart(50)
+                    for (let unit = 0; unit < 50; unit += 10) {
+                        await reader._readAndCachePart(unit, forwardProcess() as any)
+                    }
+                    expect(ranges.at(-2)).toEqual([50, 60])
+                    expect(ranges.at(-1)).toEqual([0, 60])
+                })
+
+                it('reports the run the fill is extending when the view lies in a gap', async () => {
+                    const { reader, ranges } = makeReportingReader(30)
+                    await reader._readAndCachePart(50)
+                    await reader._readAndCachePart(0, forwardProcess() as any)
+                    await reader._readAndCachePart(10, forwardProcess() as any)
+                    expect(ranges).toEqual([[50, 60], [0, 10], [0, 20]])
+                })
+
+                it('tells a loaded range from one inside the gap', async () => {
+                    const { reader } = makeReportingReader(50)
+                    await reader._readAndCachePart(50)
+                    await reader._readAndCachePart(0, forwardProcess() as any)
+                    expect((reader as any)._isRangeLoaded([52, 58])).toBe(true)
+                    expect((reader as any)._isRangeLoaded([2, 8])).toBe(true)
+                    expect((reader as any)._isRangeLoaded([20, 30])).toBe(false)
+                    expect((reader as any)._isRangeLoaded([5, 15])).toBe(false)
+                })
+
+                it('releases a read awaiting the gap only once the gap is loaded', async () => {
+                    const { reader } = makeReportingReader(50)
+                    const resolve = vi.fn()
+                    ;(reader as any)._awaitData.push({ range: [20, 30], resolve, timedOut: false, timeout: undefined })
+                    await reader._readAndCachePart(50)
+                    await reader._readAndCachePart(0, forwardProcess() as any)
+                    await reader._readAndCachePart(10, forwardProcess() as any)
+                    expect(resolve).not.toHaveBeenCalled()
+                    await reader._readAndCachePart(20, forwardProcess() as any)
+                    expect(resolve).toHaveBeenCalledOnce()
+                })
+
+                it('counts a range past the end as loaded when a run reaches the end', async () => {
+                    const { reader } = makeReportingReader(90)
+                    await reader._readAndCachePart(90)
+                    expect((reader as any)._isRangeLoaded([95, 105])).toBe(true)
+                })
+
+                it('joins parts whose bounds differ in the last bits', () => {
+                    const reader = makeReader([0, 100])
+                    ;(reader as any)._addLoadedPart(0, 0.1*3)
+                    ;(reader as any)._addLoadedPart(0.3, 1)
+                    expect((reader as any)._loadedParts).toEqual([[0, 1]])
+                })
+
+                it('forgets the loaded parts when the signal arrays are released', async () => {
+                    const { reader } = makeReportingReader(50)
+                    await reader._readAndCachePart(50)
+                    await reader.releaseSignalArrays()
+                    expect((reader as any)._loadedParts).toEqual([])
+                })
+            })
         })
     })
 
