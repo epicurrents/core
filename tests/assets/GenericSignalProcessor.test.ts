@@ -49,6 +49,12 @@ class TestSignalProcessor extends GenericSignalProcessor {
     set testDataUnitDuration(v: number) { this._dataUnitDuration = v }
     set testDataUnitCount(v: number) { this._dataUnitCount = v }
     set testDiscontinuous(v: boolean) { this._discontinuous = v }
+    testCacheTimeToRecordingTime(time: number) {
+        return this._cacheTimeToRecordingTime(time)
+    }
+    testDataUnitIndexToTime(index: number) {
+        return this._dataUnitIndexToTime(index)
+    }
 }
 
 describe('GenericSignalProcessor', () => {
@@ -293,25 +299,25 @@ describe('GenericSignalProcessor', () => {
     describe('_cacheTimeToRecordingTime', () => {
         it('should return NUMERIC_ERROR_VALUE for error input', () => {
             const proc = new TestSignalProcessor()
-            expect(proc._cacheTimeToRecordingTime(-1)).toBe(-1)
+            expect(proc.testCacheTimeToRecordingTime(-1)).toBe(-1)
         })
 
         it('should return same time for continuous recording', () => {
             const proc = new TestSignalProcessor()
             proc.testTotalDataLength = 100
-            expect(proc._cacheTimeToRecordingTime(50)).toBe(50)
+            expect(proc.testCacheTimeToRecordingTime(50)).toBe(50)
         })
 
         it('should return 0 for time 0', () => {
             const proc = new TestSignalProcessor()
             proc.testTotalDataLength = 100
-            expect(proc._cacheTimeToRecordingTime(0)).toBe(0)
+            expect(proc.testCacheTimeToRecordingTime(0)).toBe(0)
         })
 
         it('should log error for out of bounds time', () => {
             const proc = new TestSignalProcessor()
             proc.testTotalDataLength = 100
-            proc._cacheTimeToRecordingTime(200)
+            proc.testCacheTimeToRecordingTime(200)
             expect(Log.error).toHaveBeenCalled()
         })
     })
@@ -321,7 +327,7 @@ describe('GenericSignalProcessor', () => {
             const proc = new TestSignalProcessor()
             proc.testDataUnitDuration = 1
             proc.testDataUnitCount = 100
-            expect(proc._dataUnitIndexToTime(50)).toBe(50)
+            expect(proc.testDataUnitIndexToTime(50)).toBe(50)
         })
 
         it('should include prior interruptions', () => {
@@ -329,13 +335,13 @@ describe('GenericSignalProcessor', () => {
             proc.testDataUnitDuration = 1
             proc.testDataUnitCount = 100
             proc.setInterruptions(new Map([[10, 5]]) as any)
-            expect(proc._dataUnitIndexToTime(50)).toBe(55)
+            expect(proc.testDataUnitIndexToTime(50)).toBe(55)
         })
 
         it('should log error for out of bounds index', () => {
             const proc = new TestSignalProcessor()
             proc.testDataUnitCount = 10
-            proc._dataUnitIndexToTime(20)
+            proc.testDataUnitIndexToTime(20)
             expect(Log.error).toHaveBeenCalled()
         })
     })

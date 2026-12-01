@@ -93,6 +93,49 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
     }
 
     /**
+     * Convert cache time (i.e. time without interruptions) to recording time.
+     * @param time - Cache time without interruptions.
+     * @returns Matching recording time (with interruptions).
+     */
+    protected _cacheTimeToRecordingTime (time: number) {
+        if (time === NUMERIC_ERROR_VALUE) {
+            return time
+        }
+        if (time < 0 || time > this._totalDataLength) {
+            Log.error(
+                `Cannot convert cache time to recording time, given time ${time} is out of recording bounds ` +
+                `(0 - ${this._totalDataLength}).`,
+            SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        if (!time || !this._discontinuous) {
+            return time
+        }
+        return this._dataUnitIndexToTime(time/this._dataUnitDuration)
+    }
+    /**
+     * Convert a data unit index into timestamp.
+     * @param index - Data unit index to convert.
+     * @returns Recording timestamp in seconds.
+     */
+    protected _dataUnitIndexToTime (index: number) {
+        if (index < 0 || index > this._dataUnitCount) {
+            Log.error(
+                `Cannot convert data unit index to time, given index ${index} is out of recording bounds ` +
+                `(0 - ${this._dataUnitCount}).`,
+            SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        let priorGapsTotal = 0
+        for (const intr of this._interruptions) {
+            if (intr[0] < index*this._dataUnitDuration) {
+                priorGapsTotal += intr[1]
+            }
+        }
+        return index*this._dataUnitDuration + priorGapsTotal
+    }
+
+    /**
      * Recording-time end of the span within which view positions can be trusted, or -1 when
      * navigation is unrestricted (continuous recording, or a complete trusted interruption
      * table). Beyond this point on a restricted recording, the recording-time→record mapping
@@ -304,49 +347,6 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
             labelList.push(label)
         }
         this._labels.push(...labelList)
-    }
-
-    /**
-     * Convert cache time (i.e. time without interruptions) to recording time.
-     * @param time - Cache time without interruptions.
-     * @returns Matching recording time (with interruptions).
-     */
-    _cacheTimeToRecordingTime (time: number) {
-        if (time === NUMERIC_ERROR_VALUE) {
-            return time
-        }
-        if (time < 0 || time > this._totalDataLength) {
-            Log.error(
-                `Cannot convert cache time to recording time, given time ${time} is out of recording bounds ` +
-                `(0 - ${this._totalDataLength}).`,
-            SCOPE)
-            return NUMERIC_ERROR_VALUE
-        }
-        if (!time || !this._discontinuous) {
-            return time
-        }
-        return this._dataUnitIndexToTime(time/this._dataUnitDuration)
-    }
-    /**
-     * Convert a data unit index into timestamp.
-     * @param index - Data unit index to convert.
-     * @returns Recording timestamp in seconds.
-     */
-    _dataUnitIndexToTime (index: number) {
-        if (index < 0 || index > this._dataUnitCount) {
-            Log.error(
-                `Cannot convert data unit index to time, given index ${index} is out of recording bounds ` +
-                `(0 - ${this._dataUnitCount}).`,
-            SCOPE)
-            return NUMERIC_ERROR_VALUE
-        }
-        let priorGapsTotal = 0
-        for (const intr of this._interruptions) {
-            if (intr[0] < index*this._dataUnitDuration) {
-                priorGapsTotal += intr[1]
-            }
-        }
-        return index*this._dataUnitDuration + priorGapsTotal
     }
 
     getEvents (range?: number[]) {

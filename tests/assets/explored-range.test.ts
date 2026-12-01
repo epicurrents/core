@@ -113,7 +113,7 @@ describe('Whole-recording cache start', () => {
         raw._fallbackCache = {}
         raw._dataUnitSize = 1
         // A negative next position ends the sequential fill after its first read.
-        const reads = vi.spyOn(reader, '_readAndCachePart').mockResolvedValue(-1)
+        const reads = vi.spyOn(reader as any, '_readAndCachePart').mockResolvedValue(-1)
         return { reader, reads }
     }
     test('a start beyond the frontier reads the part at the frontier first', async () => {

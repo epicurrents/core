@@ -888,6 +888,393 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     }
 
     /**
+     * Read the next signal part starting from the given record index and cache it.
+     * @param start - Data record to start from (inclusive).
+     * @param process - Optional cache process to continue with this part.
+     * @returns Index of the next data record to load or NUMERIC_ERROR_VALUE if an error occurred.
+     */
+    protected async _readAndCachePart (start: number, process?: SignalCacheProcess): Promise<number> {
+        // Check that cache and all required parameters are set.
+        if (
+            !this._dataUnitDuration || !this._dataUnitCount || !this._dataUnitSize || !this._totalRecordingLength ||
+            !this._cache
+        ) {
+            Log.warn(`Could not load and cache part, recording or cache was not set up.`, SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        if (start < 0 || start*this._dataUnitDuration >= this._totalRecordingLength) {
+            Log.warn(`Could not load and cache part, start position was out of range.`, SCOPE)
+            return NUMERIC_ERROR_VALUE
+        }
+        const dataChunkRecords = Math.max(
+            Math.floor(this.SETTINGS.app.dataChunkSize/this._dataUnitSize),
+            1 // Always load at least one record at a time.
+        )
+        const startRecord = start // this.timeToDataRecordIndex(start)
+        const finalRecord = process ? process.target.end/this._dataUnitDuration
+                                    : this._dataUnitCount
+        let nextRecord = Math.min(
+            startRecord + dataChunkRecords,
+            finalRecord
+        )
+        if (nextRecord === startRecord) {
+            Log.debug(`Loading complete at record index ${nextRecord}.`, SCOPE)
+            // End of the line.
+            return nextRecord
+        }
+        try {
+            const startTime = this._dataUnitIndexToTime(startRecord)
+            const endTime = this._dataUnitIndexToTime(nextRecord)
+            const newSignals = await this._readSignalPart(startTime, endTime)
+            if (newSignals) {
+                this._finaliseSignalPart(newSignals)
+            }
+            // Check that some signals were loaded and that the process has not been cancelled/cache released while
+            // waiting for the signal data.
+            if (newSignals?.signals.length && (!process || process.continue) && this._cache) {
+                if (this.discontinuous) {
+                    // Convert start and end time to exclude interruptions.
+                    newSignals.start = this._recordingTimeToCacheTime(newSignals.start)
+                    newSignals.end = this._recordingTimeToCacheTime(newSignals.end)
+                }
+                await this._cache.insertSignals(newSignals)
+                const updated = await this.getSignalUpdatedRange()
+                if (
+                    updated.start === updated.end ||
+                    updated.start === NUMERIC_ERROR_VALUE ||
+                    updated.end === NUMERIC_ERROR_VALUE
+                ) {
+                    Log.error(`Inserting new signals to cache failed.`, SCOPE)
+                    return NUMERIC_ERROR_VALUE
+                }
+                this._addLoadedPart(newSignals.start, newSignals.end)
+                // Report signal cache progress and send new event and interruption information. The range is the loaded
+                // run around the view rather than the updated range, which spans any gap between parts written out of
+                // order. It converts to recording time: `signalCacheStatus` consumers (the navigator's cache display,
+                // view-coverage checks) compare against recording-time view positions.
+                const [progressStart, progressEnd] = this._cacheRangeToRecordingRange(
+                    ...this._reportedLoadedRun(newSignals.start)
+                )
+                if (this._updateCallback) {
+                    this._updateCallback({
+                        action: 'cache-signals',
+                        events: this.getEvents([startTime, endTime]),
+                        exploredEnd: this._exploredRecordingEnd(),
+                        // Interruption information can change as the file is loaded, they must always be reset.
+                        interruptions: this.getInterruptions(undefined, true),
+                        range: [progressStart, progressEnd],
+                        success: true,
+                    })
+                }
+                for (const [runStart, runEnd] of this._loadedParts) {
+                    this._notifyDataWaiters(...this._cacheRangeToRecordingRange(runStart, runEnd))
+                }
+                // A forward read continues where this chunk ended, which `nextRecord` already holds. The updated range
+                // cannot say where to go instead: it spans every part written so far, so after a part written ahead of
+                // this one (the view part a deep link loads before the fill reaches it) it also spans the gap between
+                // the two, and continuing from its end leaves that gap unloaded for good while the cache status
+                // reports it as loaded. The cost is reading the part written ahead once more when the fill reaches it.
+                const forward = !process || process.direction === GenericSignalReader.READ_DIRECTION_FORWARD
+                if (
+                    // Either first load or loaded preceding part previously, now load the following part.
+                    !forward && process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING
+                    && process.start >= start
+                ) {
+                    nextRecord = this._timeToDataUnitEnd(updated.end)
+                } else if (
+                    !forward && (
+                        process.direction === GenericSignalReader.READ_DIRECTION_BACKWARD ||
+                        // We loaded a following part previously, so load a preceding part next.
+                        (process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING && process.start < start)
+                    )
+                ) {
+                    if (start === 0) {
+                        // Start of recording was loaded.
+                        return 0
+                    }
+                    nextRecord = Math.max(
+                        this._timeToDataUnitIndex(updated.start) - dataChunkRecords,
+                        0 // Don't try to load negative index records.
+                    )
+                }
+                if (process) {
+                    // Update process.
+                    if (!combineSignalParts(process, newSignals)) {
+                        Log.error(
+                            `Failed to combine signal parts ${process.start} - ${process.end} and ` +
+                            `${newSignals.start} - ${newSignals.end}.`,
+                        SCOPE)
+                        return NUMERIC_ERROR_VALUE
+                    }
+                }
+                // A data unit can overflow the available cache size, so check we haven't reached cache end. A forward
+                // read asks whether this chunk reached it, for the reason above.
+                const cacheEnd = await this._cache.outputRangeEnd
+                if (cacheEnd && (forward ? newSignals.end >= cacheEnd : updated.end === cacheEnd)) {
+                    nextRecord = -1
+                }
+            }
+            // The process stays registered: this method reads ONE chunk of it, and its owner (the
+            // fill loop in `cacheSignals`) keeps calling back until the target is covered.
+            // Removal belongs to whoever pushed the process.
+            return nextRecord
+        } catch (e: unknown) {
+            Log.error(`Failed to get signals: ${(e as Error).message}.`, SCOPE, e as Error)
+            return NUMERIC_ERROR_VALUE
+        }
+    }
+
+    /**
+     * Read a single part from the cached file.
+     * @param startFrom - Starting point of the loading process in seconds of file duration.
+     * @param dataLength - Length of the requested data in seconds.
+     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch (a local file slice is synchronous and unaffected).
+     * @returns Promise containing the signal file part or null.
+     */
+    protected async _readPartFromFile (startFrom: number, dataLength: number, signal?: AbortSignal): Promise<SignalFilePart | null> {
+        if (!this._file?.data && !this._url.length) {
+            Log.error(`Could not load file part, there is no source file or URL to load from.`, SCOPE)
+            return null
+        }
+        if (!this._dataUnitSize) {
+            Log.error(`Could not load file part, data unit size has not been set.`, SCOPE)
+            return null
+        }
+        // Save starting time for debugging.
+        this._startTime = Date.now()
+        const unitStart = Math.max(
+            0,
+            Math.floor(this._timeToDataUnitIndex(startFrom))
+        )
+        const unitEnd = Math.min(
+            this._timeToDataUnitEnd(startFrom + dataLength),
+            this._dataUnitCount
+        )
+        const dataStart = this._dataOffset + unitStart*this._dataUnitSize
+        // A recording that does not end on its data-unit grid has a final unit shorter than the others, and the bytes
+        // past its end belong to whatever the format stores after the samples.
+        const dataEnd = Math.min(
+            this._dataOffset + unitEnd*this._dataUnitSize,
+            this._totalDataLength
+                ? this._dataOffset + Math.round(this._totalDataLength/this._dataUnitDuration*this._dataUnitSize)
+                : Infinity
+        )
+        const partDataLength = (dataEnd - dataStart)/this._dataUnitSize*this._dataUnitDuration
+        const getBlob = this._file?.data ? async () => {
+            // Slice the data directly from the file.
+            return this._file?.data.slice(dataStart, dataEnd) as Blob
+        } : async () => {
+            // Fetch the data from the file URL through the resilient layer: it retries transient
+            // failures, refuses through the origin's open circuit (so a dropped session does not
+            // storm the server), and throws a typed error rather than decoding an error body.
+            const headers = new Headers()
+            headers.set('Range', `bytes=${dataStart}-${dataEnd - 1}`)
+            headers.set('Accept-Encoding', 'identity')
+            if (this._authHeader) {
+                headers.set('Authorization', this._authHeader)
+            }
+            const response = await resilientFetch(this._url, { headers }, {
+                registry: networkBreakers,
+                signal,
+                // The op-queue already owns cancellation (its abort signal + LOAD_BLOCK_TIMEOUT) and
+                // re-requests superseded blocks, so run in breaker-only mode: no internal deadline
+                // (a slow block over a throttled link must not be killed) and no internal retry.
+                retries: 0,
+                timeoutMs: Infinity,
+            })
+            const blob = await response.blob()
+            if (blob instanceof File || (blob as File).lastModified) {
+                // If the response is a File, it has been downloaded in full (this can happen in e.g. Firefox).
+                return (blob as File).slice(dataStart, dataEnd)
+            }
+            return blob
+        }
+        const startTime = this._dataUnitIndexToTime(unitStart)
+        // Less the part of the final unit the recording does not have.
+        const partLength = this._dataUnitIndexToTime(unitEnd - unitStart)
+                           - ((unitEnd - unitStart)*this._dataUnitDuration - partDataLength)
+        let blob: Blob
+        try {
+            blob = await getBlob()
+        } catch {
+            if (signal?.aborted) {
+                // Superseded / cancelled by the op-queue — propagate as an abort exactly as the
+                // pre-resilientFetch fetch path did, so the caller treats it as a cancellation, not
+                // a load failure (which would log a spurious error and fail the cache commission).
+                throw new DOMException('Signal read aborted.', 'AbortError')
+            }
+            // A genuine terminal failure (auth, or an open circuit after a 401) — no data to cache.
+            return null
+        }
+        const signalFilePart = this._blobToFile(
+            blob,
+            `SignalFilePart[${startTime},${startTime + partLength}]`
+        )
+        // Cache only the visible part.
+        return {
+            data: signalFilePart,
+            dataLength: partDataLength,
+            length: partLength,
+            start: startTime,
+        } as SignalFilePart
+    }
+
+    /**
+     * Read part of raw recording signals. This method should only be used for data formats that support data units.
+     * @param start - Start time as seconds.
+     * @param end - End time as seconds.
+     * @param unknownData - Is the signal data unknown, or especially, can it contain unknown interruptions. If true, final end time is corrected to contain new interruptions (default true).
+     * @param raw - Return raw In16 signals instead of physical signals (default false).
+     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch of the underlying file part.
+     * @returns Promise with signals and corrected start and end times.
+     */
+    protected async _readSignalPart (start: number, end: number, unknownData = true, raw = false, signal?: AbortSignal)
+        : Promise<SignalCachePart & Omit<SignalDecodeResult, "signals"> | null>
+    {
+        // Check that all required parameters are set.
+        if (
+            !this._decoder ||
+            !this._dataUnitDuration || !this._dataUnitSize || !this._dataUnitSize || !this._totalRecordingLength
+        ) {
+            Log.error(`Cannot read file part, study has not been set up yet.`, SCOPE)
+            return null
+        }
+        if (!this._header) {
+            Log.error(`Cannot read file part, study header has not been set.`, SCOPE)
+            return null
+        }
+        if (this._mutex && !this._isMutexReady) {
+            Log.error(`Cannot read file part before signal cache has been initiated.`, SCOPE)
+            return null
+        }
+        if (start < 0 || start >= this._totalRecordingLength) {
+            Log.error(`Requested signal range ${start} - ${end} was out of recording bounds.`, SCOPE)
+            return null
+        }
+        if (start >= end) {
+            Log.error(`Requested signal range ${start} - ${end} was empty or invalid.`, SCOPE)
+            return null
+        }
+        if (end > this._totalRecordingLength) {
+            end = this._totalRecordingLength
+        }
+        const priorGaps = start > 0 ? this._getInterruptionTimeBetween(0, start) : 0
+        const innerGaps = this._getInterruptionTimeBetween(start, end)
+        const fileStart = start - priorGaps
+        const fileEnd = end - priorGaps - innerGaps
+        // readPartFromFile performs its own interruption detection.
+        const filePart = await this._readPartFromFile(start, end - start, signal)
+        if (!filePart) {
+            Log.error(`File loader couldn't load signal part between ${fileStart}-${fileEnd}.`, SCOPE)
+            return { signals: [], start: start, end: end }
+        }
+        // Resolve the fetched unit range now, with the same interruption table the fetch used —
+        // the decode below can add new interruptions, after which the same conversion would
+        // yield different indices than the ones actually read. Mirrors `_readPartFromFile`.
+        const exploredUnitStart = Math.max(0, Math.floor(this._timeToDataUnitIndex(start)))
+        const exploredUnitEnd = Math.min(
+            this._timeToDataUnitEnd(end),
+            this._dataUnitCount
+        )
+        const recordsPerSecond = 1/this._dataUnitDuration
+        // This block is meant to catch possible errors in the decoder and signal interpolation.
+        try {
+            // Slice a part of the file to process.
+            const startPos = Math.round((start - filePart.start)*this._dataUnitSize*recordsPerSecond)
+            const endPos = startPos + Math.round((filePart.dataLength)*this._dataUnitSize*recordsPerSecond)
+            if (startPos < 0) {
+                Log.error(`File starting position is smaller than zero (${startPos})!`, SCOPE)
+                throw new Error()
+            }
+            if (startPos >= endPos) {
+                Log.error(`File starting position is greater than ending position (${startPos} > ${endPos})!`, SCOPE)
+                throw new Error()
+            }
+            if (endPos > filePart.data.size) {
+                Log.warn(
+                    `File ending position is greater than the file size (${endPos} > ${filePart.data.size})!`,
+                SCOPE)
+                filePart.dataLength = (filePart.data.size - startPos)/(this._dataUnitSize*recordsPerSecond)
+            }
+            const chunk = filePart.data.slice(startPos, Math.min(endPos, filePart.data.size))
+            const chunkBuffer = await chunk.arrayBuffer()
+            // Byte offset is always 0, as we slice the data to start from the correct position.
+            // Add up all interruptions until this point.
+            const sigData = this._decoder.decodeData(
+                                this._fileTypeHeader,
+                                chunkBuffer,
+                                0,
+                                (start - priorGaps)*recordsPerSecond,
+                                filePart.dataLength/this._dataUnitDuration,
+                                priorGaps,
+                                raw
+                            )
+            if (!sigData?.signals) {
+                return {
+                    signals: [],
+                    start: start,
+                    end: end,
+                }
+            }
+            // Cache possible new events.
+            if (sigData.events?.length) {
+                this.addNewEvents(...sigData.events)
+            }
+            if (sigData.interruptions?.size) {
+                this.addNewInterruptions(sigData.interruptions)
+                if (unknownData) {
+                    // Include new interruptions to end time.
+                    let total = 0
+                    for (const intr of sigData.interruptions.values()) {
+                        total += intr
+                    }
+                    end += total - innerGaps // Total minus already known interruptions.
+                }
+            }
+            // The decoded units' timing TALs are now known; advance the exploration frontier
+            // (no-op unless the range is contiguous with the already-explored span).
+            this._extendExploredUnits(exploredUnitStart, exploredUnitEnd)
+            // Construct a cache object to return the signal data in.
+            const cacheSignals = [] as SignalCachePart["signals"]
+            for (let i=0; i<sigData.signals.length; i++) {
+                const sigSr = this._header.signals[i].samplingRate
+                const isAnnotation = this._header.signals[i].modality === 'annotation'
+                                     ? true : false
+                cacheSignals.push({
+                    data: isAnnotation ? new Float32Array() : new Float32Array(sigData.signals[i]),
+                    samplingRate: isAnnotation ? 0 : sigSr,
+                })
+            }
+            // Setup-declared derivations are appended here, and again in every format that
+            // overrides this method, but the values that survive are the ones
+            // `_finaliseSignalPart` recomputes once the polarity correction has been applied.
+            // Each derivation contributes one extra cache slot after the source ones — the indices
+            // line up with the slots `setupMutex` / `setupCache` allocated. Computed against raw
+            // (unfiltered) samples so display filters apply downstream in the montage processor.
+            for (const slot of this._derivationSlots) {
+                cacheSignals.push({
+                    data: this._materialiseDerivation(slot, cacheSignals),
+                    samplingRate: slot.samplingRate,
+                })
+            }
+            return {
+                signals: cacheSignals,
+                start: start,
+                end: end,
+                events: sigData.events,
+                interruptions: sigData.interruptions,
+            }
+        } catch (e: unknown) {
+            Log.error(
+                `Failed to load signal part between ${start} and ${end}: ${(e as Error).message}`,
+                SCOPE,
+                e as Error
+            )
+            return null
+        }
+    }
+
+    /**
      * The loaded run to report as the cache range, in cache time: the run holding the view position, or the run at
      * `latest` when the view lies in none. A view in a gap is shown the run the fill is extending, which moves with
      * every part it reads, and a view inside a run is not shown a part loaded elsewhere, which changes nothing it
@@ -1508,143 +1895,6 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         return responseSigs
     }
 
-    /**
-     * Read the next signal part starting from the given record index and cache it.
-     * @param start - Data record to start from (inclusive).
-     * @param process - Optional cache process to continue with this part.
-     * @returns Index of the next data record to load or NUMERIC_ERROR_VALUE if an error occurred.
-     */
-    async _readAndCachePart (start: number, process?: SignalCacheProcess): Promise<number> {
-        // Check that cache and all required parameters are set.
-        if (
-            !this._dataUnitDuration || !this._dataUnitCount || !this._dataUnitSize || !this._totalRecordingLength ||
-            !this._cache
-        ) {
-            Log.warn(`Could not load and cache part, recording or cache was not set up.`, SCOPE)
-            return NUMERIC_ERROR_VALUE
-        }
-        if (start < 0 || start*this._dataUnitDuration >= this._totalRecordingLength) {
-            Log.warn(`Could not load and cache part, start position was out of range.`, SCOPE)
-            return NUMERIC_ERROR_VALUE
-        }
-        const dataChunkRecords = Math.max(
-            Math.floor(this.SETTINGS.app.dataChunkSize/this._dataUnitSize),
-            1 // Always load at least one record at a time.
-        )
-        const startRecord = start // this.timeToDataRecordIndex(start)
-        const finalRecord = process ? process.target.end/this._dataUnitDuration
-                                    : this._dataUnitCount
-        let nextRecord = Math.min(
-            startRecord + dataChunkRecords,
-            finalRecord
-        )
-        if (nextRecord === startRecord) {
-            Log.debug(`Loading complete at record index ${nextRecord}.`, SCOPE)
-            // End of the line.
-            return nextRecord
-        }
-        try {
-            const startTime = this._dataUnitIndexToTime(startRecord)
-            const endTime = this._dataUnitIndexToTime(nextRecord)
-            const newSignals = await this._readSignalPart(startTime, endTime)
-            if (newSignals) {
-                this._finaliseSignalPart(newSignals)
-            }
-            // Check that some signals were loaded and that the process has not been cancelled/cache released while
-            // waiting for the signal data.
-            if (newSignals?.signals.length && (!process || process.continue) && this._cache) {
-                if (this.discontinuous) {
-                    // Convert start and end time to exclude interruptions.
-                    newSignals.start = this._recordingTimeToCacheTime(newSignals.start)
-                    newSignals.end = this._recordingTimeToCacheTime(newSignals.end)
-                }
-                await this._cache.insertSignals(newSignals)
-                const updated = await this.getSignalUpdatedRange()
-                if (
-                    updated.start === updated.end ||
-                    updated.start === NUMERIC_ERROR_VALUE ||
-                    updated.end === NUMERIC_ERROR_VALUE
-                ) {
-                    Log.error(`Inserting new signals to cache failed.`, SCOPE)
-                    return NUMERIC_ERROR_VALUE
-                }
-                this._addLoadedPart(newSignals.start, newSignals.end)
-                // Report signal cache progress and send new event and interruption information. The range is the loaded
-                // run around the view rather than the updated range, which spans any gap between parts written out of
-                // order. It converts to recording time: `signalCacheStatus` consumers (the navigator's cache display,
-                // view-coverage checks) compare against recording-time view positions.
-                const [progressStart, progressEnd] = this._cacheRangeToRecordingRange(
-                    ...this._reportedLoadedRun(newSignals.start)
-                )
-                if (this._updateCallback) {
-                    this._updateCallback({
-                        action: 'cache-signals',
-                        events: this.getEvents([startTime, endTime]),
-                        exploredEnd: this._exploredRecordingEnd(),
-                        // Interruption information can change as the file is loaded, they must always be reset.
-                        interruptions: this.getInterruptions(undefined, true),
-                        range: [progressStart, progressEnd],
-                        success: true,
-                    })
-                }
-                for (const [runStart, runEnd] of this._loadedParts) {
-                    this._notifyDataWaiters(...this._cacheRangeToRecordingRange(runStart, runEnd))
-                }
-                // A forward read continues where this chunk ended, which `nextRecord` already holds. The updated range
-                // cannot say where to go instead: it spans every part written so far, so after a part written ahead of
-                // this one (the view part a deep link loads before the fill reaches it) it also spans the gap between
-                // the two, and continuing from its end leaves that gap unloaded for good while the cache status
-                // reports it as loaded. The cost is reading the part written ahead once more when the fill reaches it.
-                const forward = !process || process.direction === GenericSignalReader.READ_DIRECTION_FORWARD
-                if (
-                    // Either first load or loaded preceding part previously, now load the following part.
-                    !forward && process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING
-                    && process.start >= start
-                ) {
-                    nextRecord = this._timeToDataUnitEnd(updated.end)
-                } else if (
-                    !forward && (
-                        process.direction === GenericSignalReader.READ_DIRECTION_BACKWARD ||
-                        // We loaded a following part previously, so load a preceding part next.
-                        (process.direction === GenericSignalReader.READ_DIRECTION_ALTERNATING && process.start < start)
-                    )
-                ) {
-                    if (start === 0) {
-                        // Start of recording was loaded.
-                        return 0
-                    }
-                    nextRecord = Math.max(
-                        this._timeToDataUnitIndex(updated.start) - dataChunkRecords,
-                        0 // Don't try to load negative index records.
-                    )
-                }
-                if (process) {
-                    // Update process.
-                    if (!combineSignalParts(process, newSignals)) {
-                        Log.error(
-                            `Failed to combine signal parts ${process.start} - ${process.end} and ` +
-                            `${newSignals.start} - ${newSignals.end}.`,
-                        SCOPE)
-                        return NUMERIC_ERROR_VALUE
-                    }
-                }
-                // A data unit can overflow the available cache size, so check we haven't reached cache end. A forward
-                // read asks whether this chunk reached it, for the reason above.
-                const cacheEnd = await this._cache.outputRangeEnd
-                if (cacheEnd && (forward ? newSignals.end >= cacheEnd : updated.end === cacheEnd)) {
-                    nextRecord = -1
-                }
-            }
-            // The process stays registered: this method reads ONE chunk of it, and its owner (the
-            // fill loop in `cacheSignals`) keeps calling back until the target is covered.
-            // Removal belongs to whoever pushed the process.
-            return nextRecord
-        } catch (e: unknown) {
-            Log.error(`Failed to get signals: ${(e as Error).message}.`, SCOPE, e as Error)
-            return NUMERIC_ERROR_VALUE
-        }
-    }
-
     async readFileFromUrl (url?: string) {
         const headers = new Headers()
         if (this._authHeader) {
@@ -1667,256 +1917,6 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             // resilientFetch threw a terminal NetworkError (or the blob read failed).
             Log.error(`Error loading file from URL '${url || this._url}':`, SCOPE, reason as Error)
             return false
-        }
-    }
-
-    /**
-     * Read a single part from the cached file.
-     * @param startFrom - Starting point of the loading process in seconds of file duration.
-     * @param dataLength - Length of the requested data in seconds.
-     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch (a local file slice is synchronous and unaffected).
-     * @returns Promise containing the signal file part or null.
-     */
-    async _readPartFromFile (startFrom: number, dataLength: number, signal?: AbortSignal): Promise<SignalFilePart | null> {
-        if (!this._file?.data && !this._url.length) {
-            Log.error(`Could not load file part, there is no source file or URL to load from.`, SCOPE)
-            return null
-        }
-        if (!this._dataUnitSize) {
-            Log.error(`Could not load file part, data unit size has not been set.`, SCOPE)
-            return null
-        }
-        // Save starting time for debugging.
-        this._startTime = Date.now()
-        const unitStart = Math.max(
-            0,
-            Math.floor(this._timeToDataUnitIndex(startFrom))
-        )
-        const unitEnd = Math.min(
-            this._timeToDataUnitEnd(startFrom + dataLength),
-            this._dataUnitCount
-        )
-        const dataStart = this._dataOffset + unitStart*this._dataUnitSize
-        // A recording that does not end on its data-unit grid has a final unit shorter than the others, and the bytes
-        // past its end belong to whatever the format stores after the samples.
-        const dataEnd = Math.min(
-            this._dataOffset + unitEnd*this._dataUnitSize,
-            this._totalDataLength
-                ? this._dataOffset + Math.round(this._totalDataLength/this._dataUnitDuration*this._dataUnitSize)
-                : Infinity
-        )
-        const partDataLength = (dataEnd - dataStart)/this._dataUnitSize*this._dataUnitDuration
-        const getBlob = this._file?.data ? async () => {
-            // Slice the data directly from the file.
-            return this._file?.data.slice(dataStart, dataEnd) as Blob
-        } : async () => {
-            // Fetch the data from the file URL through the resilient layer: it retries transient
-            // failures, refuses through the origin's open circuit (so a dropped session does not
-            // storm the server), and throws a typed error rather than decoding an error body.
-            const headers = new Headers()
-            headers.set('Range', `bytes=${dataStart}-${dataEnd - 1}`)
-            headers.set('Accept-Encoding', 'identity')
-            if (this._authHeader) {
-                headers.set('Authorization', this._authHeader)
-            }
-            const response = await resilientFetch(this._url, { headers }, {
-                registry: networkBreakers,
-                signal,
-                // The op-queue already owns cancellation (its abort signal + LOAD_BLOCK_TIMEOUT) and
-                // re-requests superseded blocks, so run in breaker-only mode: no internal deadline
-                // (a slow block over a throttled link must not be killed) and no internal retry.
-                retries: 0,
-                timeoutMs: Infinity,
-            })
-            const blob = await response.blob()
-            if (blob instanceof File || (blob as File).lastModified) {
-                // If the response is a File, it has been downloaded in full (this can happen in e.g. Firefox).
-                return (blob as File).slice(dataStart, dataEnd)
-            }
-            return blob
-        }
-        const startTime = this._dataUnitIndexToTime(unitStart)
-        // Less the part of the final unit the recording does not have.
-        const partLength = this._dataUnitIndexToTime(unitEnd - unitStart)
-                           - ((unitEnd - unitStart)*this._dataUnitDuration - partDataLength)
-        let blob: Blob
-        try {
-            blob = await getBlob()
-        } catch {
-            if (signal?.aborted) {
-                // Superseded / cancelled by the op-queue — propagate as an abort exactly as the
-                // pre-resilientFetch fetch path did, so the caller treats it as a cancellation, not
-                // a load failure (which would log a spurious error and fail the cache commission).
-                throw new DOMException('Signal read aborted.', 'AbortError')
-            }
-            // A genuine terminal failure (auth, or an open circuit after a 401) — no data to cache.
-            return null
-        }
-        const signalFilePart = this._blobToFile(
-            blob,
-            `SignalFilePart[${startTime},${startTime + partLength}]`
-        )
-        // Cache only the visible part.
-        return {
-            data: signalFilePart,
-            dataLength: partDataLength,
-            length: partLength,
-            start: startTime,
-        } as SignalFilePart
-    }
-
-    /**
-     * Read part of raw recording signals. This method should only be used for data formats that support data units.
-     * @param start - Start time as seconds.
-     * @param end - End time as seconds.
-     * @param unknownData - Is the signal data unknown, or especially, can it contain unknown interruptions. If true, final end time is corrected to contain new interruptions (default true).
-     * @param raw - Return raw In16 signals instead of physical signals (default false).
-     * @param signal - Optional AbortSignal that cancels an in-flight URL fetch of the underlying file part.
-     * @returns Promise with signals and corrected start and end times.
-     */
-    async _readSignalPart (start: number, end: number, unknownData = true, raw = false, signal?: AbortSignal)
-        : Promise<SignalCachePart & Omit<SignalDecodeResult, "signals"> | null>
-    {
-        // Check that all required parameters are set.
-        if (
-            !this._decoder ||
-            !this._dataUnitDuration || !this._dataUnitSize || !this._dataUnitSize || !this._totalRecordingLength
-        ) {
-            Log.error(`Cannot read file part, study has not been set up yet.`, SCOPE)
-            return null
-        }
-        if (!this._header) {
-            Log.error(`Cannot read file part, study header has not been set.`, SCOPE)
-            return null
-        }
-        if (this._mutex && !this._isMutexReady) {
-            Log.error(`Cannot read file part before signal cache has been initiated.`, SCOPE)
-            return null
-        }
-        if (start < 0 || start >= this._totalRecordingLength) {
-            Log.error(`Requested signal range ${start} - ${end} was out of recording bounds.`, SCOPE)
-            return null
-        }
-        if (start >= end) {
-            Log.error(`Requested signal range ${start} - ${end} was empty or invalid.`, SCOPE)
-            return null
-        }
-        if (end > this._totalRecordingLength) {
-            end = this._totalRecordingLength
-        }
-        const priorGaps = start > 0 ? this._getInterruptionTimeBetween(0, start) : 0
-        const innerGaps = this._getInterruptionTimeBetween(start, end)
-        const fileStart = start - priorGaps
-        const fileEnd = end - priorGaps - innerGaps
-        // readPartFromFile performs its own interruption detection.
-        const filePart = await this._readPartFromFile(start, end - start, signal)
-        if (!filePart) {
-            Log.error(`File loader couldn't load signal part between ${fileStart}-${fileEnd}.`, SCOPE)
-            return { signals: [], start: start, end: end }
-        }
-        // Resolve the fetched unit range now, with the same interruption table the fetch used —
-        // the decode below can add new interruptions, after which the same conversion would
-        // yield different indices than the ones actually read. Mirrors `_readPartFromFile`.
-        const exploredUnitStart = Math.max(0, Math.floor(this._timeToDataUnitIndex(start)))
-        const exploredUnitEnd = Math.min(
-            this._timeToDataUnitEnd(end),
-            this._dataUnitCount
-        )
-        const recordsPerSecond = 1/this._dataUnitDuration
-        // This block is meant to catch possible errors in the decoder and signal interpolation.
-        try {
-            // Slice a part of the file to process.
-            const startPos = Math.round((start - filePart.start)*this._dataUnitSize*recordsPerSecond)
-            const endPos = startPos + Math.round((filePart.dataLength)*this._dataUnitSize*recordsPerSecond)
-            if (startPos < 0) {
-                Log.error(`File starting position is smaller than zero (${startPos})!`, SCOPE)
-                throw new Error()
-            }
-            if (startPos >= endPos) {
-                Log.error(`File starting position is greater than ending position (${startPos} > ${endPos})!`, SCOPE)
-                throw new Error()
-            }
-            if (endPos > filePart.data.size) {
-                Log.warn(
-                    `File ending position is greater than the file size (${endPos} > ${filePart.data.size})!`,
-                SCOPE)
-                filePart.dataLength = (filePart.data.size - startPos)/(this._dataUnitSize*recordsPerSecond)
-            }
-            const chunk = filePart.data.slice(startPos, Math.min(endPos, filePart.data.size))
-            const chunkBuffer = await chunk.arrayBuffer()
-            // Byte offset is always 0, as we slice the data to start from the correct position.
-            // Add up all interruptions until this point.
-            const sigData = this._decoder.decodeData(
-                                this._fileTypeHeader,
-                                chunkBuffer,
-                                0,
-                                (start - priorGaps)*recordsPerSecond,
-                                filePart.dataLength/this._dataUnitDuration,
-                                priorGaps,
-                                raw
-                            )
-            if (!sigData?.signals) {
-                return {
-                    signals: [],
-                    start: start,
-                    end: end,
-                }
-            }
-            // Cache possible new events.
-            if (sigData.events?.length) {
-                this.addNewEvents(...sigData.events)
-            }
-            if (sigData.interruptions?.size) {
-                this.addNewInterruptions(sigData.interruptions)
-                if (unknownData) {
-                    // Include new interruptions to end time.
-                    let total = 0
-                    for (const intr of sigData.interruptions.values()) {
-                        total += intr
-                    }
-                    end += total - innerGaps // Total minus already known interruptions.
-                }
-            }
-            // The decoded units' timing TALs are now known; advance the exploration frontier
-            // (no-op unless the range is contiguous with the already-explored span).
-            this._extendExploredUnits(exploredUnitStart, exploredUnitEnd)
-            // Construct a cache object to return the signal data in.
-            const cacheSignals = [] as SignalCachePart["signals"]
-            for (let i=0; i<sigData.signals.length; i++) {
-                const sigSr = this._header.signals[i].samplingRate
-                const isAnnotation = this._header.signals[i].modality === 'annotation'
-                                     ? true : false
-                cacheSignals.push({
-                    data: isAnnotation ? new Float32Array() : new Float32Array(sigData.signals[i]),
-                    samplingRate: isAnnotation ? 0 : sigSr,
-                })
-            }
-            // Setup-declared derivations are appended here, and again in every format that
-            // overrides this method, but the values that survive are the ones
-            // `_finaliseSignalPart` recomputes once the polarity correction has been applied.
-            // Each derivation contributes one extra cache slot after the source ones — the indices
-            // line up with the slots `setupMutex` / `setupCache` allocated. Computed against raw
-            // (unfiltered) samples so display filters apply downstream in the montage processor.
-            for (const slot of this._derivationSlots) {
-                cacheSignals.push({
-                    data: this._materialiseDerivation(slot, cacheSignals),
-                    samplingRate: slot.samplingRate,
-                })
-            }
-            return {
-                signals: cacheSignals,
-                start: start,
-                end: end,
-                events: sigData.events,
-                interruptions: sigData.interruptions,
-            }
-        } catch (e: unknown) {
-            Log.error(
-                `Failed to load signal part between ${start} and ${end}: ${(e as Error).message}`,
-                SCOPE,
-                e as Error
-            )
-            return null
         }
     }
 

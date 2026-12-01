@@ -105,6 +105,12 @@ class TestSignalReader extends GenericSignalReader {
     testFinaliseSignalPart(part: any) {
         return this._finaliseSignalPart(part)
     }
+    testReadAndCachePart(start: number, process?: any) {
+        return this._readAndCachePart(start, process)
+    }
+    testReadPartFromFile(startFrom: number, dataLength: number) {
+        return this._readPartFromFile(startFrom, dataLength)
+    }
 }
 
 describe('GenericSignalReader', () => {
@@ -189,7 +195,7 @@ describe('GenericSignalReader', () => {
     describe('_readAndCachePart', () => {
         it('should return error when not set up', async () => {
             const reader = new TestSignalReader()
-            const result = await reader._readAndCachePart(0)
+            const result = await reader.testReadAndCachePart(0)
             expect(result).toBe(-1)
             expect(Log.warn).toHaveBeenCalled()
         })
@@ -201,7 +207,7 @@ describe('GenericSignalReader', () => {
             reader.testDataUnitSize = 256
             reader.testTotalRecordingLength = 100
             reader.setupCache(100)
-            const result = await reader._readAndCachePart(200)
+            const result = await reader.testReadAndCachePart(200)
             expect(result).toBe(-1)
         })
 
@@ -246,17 +252,17 @@ describe('GenericSignalReader', () => {
 
             it('continues from the end of the chunk it read, not from the end of the updated range', async () => {
                 const reader = makeReader([0, 60])
-                expect(await reader._readAndCachePart(0, forwardProcess() as any)).toBe(10)
+                expect(await reader.testReadAndCachePart(0, forwardProcess() as any)).toBe(10)
             })
 
             it('does not stop when only the part written ahead reached the cache end', async () => {
                 const reader = makeReader([0, 100])
-                expect(await reader._readAndCachePart(0, forwardProcess() as any)).toBe(10)
+                expect(await reader.testReadAndCachePart(0, forwardProcess() as any)).toBe(10)
             })
 
             it('stops once its own chunk reaches the cache end', async () => {
                 const reader = makeReader([0, 100])
-                expect(await reader._readAndCachePart(90, forwardProcess() as any)).toBe(-1)
+                expect(await reader.testReadAndCachePart(90, forwardProcess() as any)).toBe(-1)
             })
 
             describe('the cache range it reports after parts written out of order', () => {
@@ -273,16 +279,16 @@ describe('GenericSignalReader', () => {
 
                 it('reports the run around the view while the fill loads before it', async () => {
                     const { reader, ranges } = makeReportingReader(50)
-                    await reader._readAndCachePart(50)
-                    await reader._readAndCachePart(0, forwardProcess() as any)
+                    await reader.testReadAndCachePart(50)
+                    await reader.testReadAndCachePart(0, forwardProcess() as any)
                     expect(ranges).toEqual([[50, 60], [50, 60]])
                 })
 
                 it('reports the joined run once the fill reaches the part at the view', async () => {
                     const { reader, ranges } = makeReportingReader(50)
-                    await reader._readAndCachePart(50)
+                    await reader.testReadAndCachePart(50)
                     for (let unit = 0; unit < 50; unit += 10) {
-                        await reader._readAndCachePart(unit, forwardProcess() as any)
+                        await reader.testReadAndCachePart(unit, forwardProcess() as any)
                     }
                     expect(ranges.at(-2)).toEqual([50, 60])
                     expect(ranges.at(-1)).toEqual([0, 60])
@@ -290,16 +296,16 @@ describe('GenericSignalReader', () => {
 
                 it('reports the run the fill is extending when the view lies in a gap', async () => {
                     const { reader, ranges } = makeReportingReader(30)
-                    await reader._readAndCachePart(50)
-                    await reader._readAndCachePart(0, forwardProcess() as any)
-                    await reader._readAndCachePart(10, forwardProcess() as any)
+                    await reader.testReadAndCachePart(50)
+                    await reader.testReadAndCachePart(0, forwardProcess() as any)
+                    await reader.testReadAndCachePart(10, forwardProcess() as any)
                     expect(ranges).toEqual([[50, 60], [0, 10], [0, 20]])
                 })
 
                 it('tells a loaded range from one inside the gap', async () => {
                     const { reader } = makeReportingReader(50)
-                    await reader._readAndCachePart(50)
-                    await reader._readAndCachePart(0, forwardProcess() as any)
+                    await reader.testReadAndCachePart(50)
+                    await reader.testReadAndCachePart(0, forwardProcess() as any)
                     expect((reader as any)._isRangeLoaded([52, 58])).toBe(true)
                     expect((reader as any)._isRangeLoaded([2, 8])).toBe(true)
                     expect((reader as any)._isRangeLoaded([20, 30])).toBe(false)
@@ -310,17 +316,17 @@ describe('GenericSignalReader', () => {
                     const { reader } = makeReportingReader(50)
                     const resolve = vi.fn()
                     ;(reader as any)._awaitData.push({ range: [20, 30], resolve, timedOut: false, timeout: undefined })
-                    await reader._readAndCachePart(50)
-                    await reader._readAndCachePart(0, forwardProcess() as any)
-                    await reader._readAndCachePart(10, forwardProcess() as any)
+                    await reader.testReadAndCachePart(50)
+                    await reader.testReadAndCachePart(0, forwardProcess() as any)
+                    await reader.testReadAndCachePart(10, forwardProcess() as any)
                     expect(resolve).not.toHaveBeenCalled()
-                    await reader._readAndCachePart(20, forwardProcess() as any)
+                    await reader.testReadAndCachePart(20, forwardProcess() as any)
                     expect(resolve).toHaveBeenCalledOnce()
                 })
 
                 it('counts a range past the end as loaded when a run reaches the end', async () => {
                     const { reader } = makeReportingReader(90)
-                    await reader._readAndCachePart(90)
+                    await reader.testReadAndCachePart(90)
                     expect((reader as any)._isRangeLoaded([95, 105])).toBe(true)
                 })
 
@@ -333,7 +339,7 @@ describe('GenericSignalReader', () => {
 
                 it('forgets the loaded parts when the signal arrays are released', async () => {
                     const { reader } = makeReportingReader(50)
-                    await reader._readAndCachePart(50)
+                    await reader.testReadAndCachePart(50)
                     await reader.releaseSignalArrays()
                     expect((reader as any)._loadedParts).toEqual([])
                 })
@@ -344,7 +350,7 @@ describe('GenericSignalReader', () => {
     describe('_readPartFromFile', () => {
         it('should return null when no URL', async () => {
             const reader = new TestSignalReader()
-            const result = await reader._readPartFromFile(0, 10)
+            const result = await reader.testReadPartFromFile(0, 10)
             expect(result).toBeNull()
             expect(Log.error).toHaveBeenCalled()
         })
@@ -352,7 +358,7 @@ describe('GenericSignalReader', () => {
         it('should return null when data unit size not set', async () => {
             const reader = new TestSignalReader()
             reader.url = 'https://example.com/file.edf'
-            const result = await reader._readPartFromFile(0, 10)
+            const result = await reader.testReadPartFromFile(0, 10)
             expect(result).toBeNull()
             expect(Log.error).toHaveBeenCalled()
         })
@@ -378,14 +384,14 @@ describe('GenericSignalReader', () => {
             }
 
             it('reads the final, shorter unit', async () => {
-                const part = await makeReader()._readPartFromFile(2, 0.5)
+                const part = await makeReader().testReadPartFromFile(2, 0.5)
                 expect(part?.data.size).toBe(2)
                 expect(part?.dataLength).toBe(0.5)
                 expect(part?.length).toBe(0.5)
             })
 
             it('stops at the end of the samples rather than the end of the file', async () => {
-                const part = await makeReader()._readPartFromFile(0, 2.5)
+                const part = await makeReader().testReadPartFromFile(0, 2.5)
                 const bytes = new Uint8Array(await part!.data.arrayBuffer())
                 expect(bytes.length).toBe(10)
                 expect(bytes.includes(9)).toBe(false)
@@ -393,7 +399,7 @@ describe('GenericSignalReader', () => {
             })
 
             it('reads whole units as before', async () => {
-                const part = await makeReader()._readPartFromFile(0, 2)
+                const part = await makeReader().testReadPartFromFile(0, 2)
                 expect(part?.data.size).toBe(8)
                 expect(part?.dataLength).toBe(2)
                 expect(part?.length).toBe(2)

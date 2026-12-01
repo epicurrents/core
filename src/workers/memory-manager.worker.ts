@@ -25,24 +25,6 @@ export class MemoryManagerWorker extends BaseWorker {
         ])
     }
 
-    async releaseAndRearrange (msgData: WorkerMessage['data']) {
-        const data = this._validate(
-            msgData as MemoryManagerWorkerCommission['release-and-rearrange'],
-            {
-                rearrange: 'Array',
-                release: 'Array',
-            }
-        )
-        if (!data) {
-            return this._failure(msgData)
-        }
-        if (this._removeAndRearrange(data.release, data.rearrange)) {
-            return this._success(msgData, { result: { rearrange: data.rearrange } })
-        } else {
-            return this._failure(msgData, `Remove and rearrange action failed.`)
-        }
-    }
-
     /**
      * Remove the given index ranges from buffer and rearrange the remaining elements to fill the empty spaces.
      * This method will update the new index values to `rearrange` member in-place.
@@ -50,7 +32,7 @@ export class MemoryManagerWorker extends BaseWorker {
      * @param rearrange - The elements to rearrange.
      * @returns success (true/false)
      */
-    _removeAndRearrange (remove: number[][], rearrange: { id: string, range: number[] }[]): boolean {
+    protected _removeAndRearrange (remove: number[][], rearrange: { id: string, range: number[] }[]): boolean {
         if (!this._buffer || !this._view) {
             Log.error('Cannot remove and rearrange buffer when the buffer is not set.', SCOPE)
             return false
@@ -117,6 +99,24 @@ export class MemoryManagerWorker extends BaseWorker {
         // waiter sleeps its full timeout even though the lock cleared immediately.
         Atomics.notify(this._view, 0)
         return true
+    }
+
+    async releaseAndRearrange (msgData: WorkerMessage['data']) {
+        const data = this._validate(
+            msgData as MemoryManagerWorkerCommission['release-and-rearrange'],
+            {
+                rearrange: 'Array',
+                release: 'Array',
+            }
+        )
+        if (!data) {
+            return this._failure(msgData)
+        }
+        if (this._removeAndRearrange(data.release, data.rearrange)) {
+            return this._success(msgData, { result: { rearrange: data.rearrange } })
+        } else {
+            return this._failure(msgData, `Remove and rearrange action failed.`)
+        }
     }
 
     async setBuffer (msgData: WorkerMessage['data']) {
