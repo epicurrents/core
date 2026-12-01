@@ -60,8 +60,6 @@ export default abstract class GenericStudyImporter extends GenericAsset implemen
     }
      */
     protected _fileTypes: AssociatedFileType[]
-    /** A substitute processor to use in environments where workers cannot be used. */
-    protected _getWorkerSubstitute: (() => Worker | null) = () => null
     protected _matchPatterns: RegExp[] = []
     protected _memoryManager: MemoryManager | null  = null
     protected _modalities: string[]
@@ -142,6 +140,11 @@ export default abstract class GenericStudyImporter extends GenericAsset implemen
             timeoutMs: Infinity,
         })
         return response.arrayBuffer()
+    }
+
+    /** A substitute processor to use in environments where workers cannot be used. */
+    protected _getWorkerSubstitute (): Worker | null {
+        return null
     }
 
     destroy () {
