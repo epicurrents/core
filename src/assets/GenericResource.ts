@@ -26,7 +26,7 @@ export default abstract class GenericResource extends GenericAsset implements Da
      * @param _serialized - A serialized object presenting a resource.
      * @returns The deserialized resource instance, or null if deserialization fails or is not supported.
      */
-    static readonly fromSerialized = (_serialized: Partial<GenericResource>): GenericResource | null => {
+    static fromSerialized (_serialized: Partial<GenericResource>): GenericResource | null {
         Log.error('GenericResource cannot be deserialized directly. Use a subclass instead.', SCOPE)
         return null
     }
