@@ -75,7 +75,7 @@ export default class GenericBiosignalSetup implements BiosignalSetup {
 
     loadConfig (recordSignals: BiosignalChannel[], config: ConfigBiosignalSetup) {
         // Helper method for producing a prototype channel.
-        const getChannel = (index: number, config?: Partial<BiosignalChannelTemplate>) => {
+        const getChannel = (index: number, config?: Partial<BiosignalChannelTemplate> & { variantOf?: string }) => {
             return {
                 averaged: config?.averaged || false,
                 displayPolarity: config?.polarity || 0,
@@ -87,6 +87,7 @@ export default class GenericBiosignalSetup implements BiosignalSetup {
                 samplingRate: config?.samplingRate || 0,
                 scale: config?.scale || 0,
                 unit: config?.unit || '?',
+                variantOf: config?.variantOf,
             } as SetupChannel
         }
         // Helper method for producing a prototype derivation.
@@ -154,12 +155,6 @@ export default class GenericBiosignalSetup implements BiosignalSetup {
         }
         // Don't rematch already matched signals.
         const matchedSigs = [] as number[]
-        // Suffix used for pre-correction original channels (e.g. Fp1_orig).
-        // Only defined when the config explicitly provides it — if absent, auto-include
-        // is skipped entirely so no assumptions are made about channel naming.
-        // These channels are reserved for auto-include and must not be claimed by the
-        // main config-loop pattern scan.
-        const origSfx = config.correctedChannelSuffix?.toLowerCase()
         // Try to match config channels to record signals.
         if (config.channels) {
             config_loop:
@@ -195,11 +190,9 @@ export default class GenericBiosignalSetup implements BiosignalSetup {
                         if (matchedSigs.includes(i)) {
                             continue
                         }
-                        // Skip _orig channels here — they are reserved for auto-include
-                        // after this loop.  Claiming them now would prevent auto-include
-                        // from pairing them with their primary channel and could steal a
-                        // setup slot meant for a different (non-_orig) channel.
-                        if (origSfx && recordSignals[i].name.toLowerCase().endsWith(origSfx)) {
+                        // A kept variant is not offered to a pattern: it joins the setup with its channel, after
+                        // this loop, and a pattern that claimed it would fill a slot meant for another channel.
+                        if (recordSignals[i].variantOf) {
                             continue
                         }
                         if (recordSignals[i].name.match(new RegExp(chan.pattern, 'i')) !== null) {
@@ -234,44 +227,33 @@ export default class GenericBiosignalSetup implements BiosignalSetup {
                     })
                 )
             }
-            // Auto-include original (pre-correction) counterparts for any matched channel that has one.
-            // Only runs when the config explicitly provides a correctedChannelSuffix — if absent,
-            // no auto-include is attempted so no assumptions are made about channel naming.
-            // Snapshot to avoid iterating over entries we're about to add.
-            const sfx = config.correctedChannelSuffix
-            const primaryChannels = this._channels.slice()
-            for (const primary of primaryChannels) {
-                if (!sfx || !primary.name || primary.name.endsWith(sfx)) {
-                    continue
-                }
-                // Use the actual matched source signal name (not the setup config name) to find the
-                // _orig counterpart — they share the same casing as the file (e.g. "Fp1" → "Fp1_orig"),
-                // while the config name may use a different case convention (e.g. "fp1").
+            // A kept variant joins the setup with the channel it is a variant of, taking that channel's properties
+            // and naming it by its setup name. Snapshot to avoid iterating over the entries added here.
+            for (const primary of this._channels.slice()) {
+                // The variant names its channel as the source does, which the setup's own name may spell otherwise.
                 const sourceName = recordSignals[primary.index]?.name
-                if (!sourceName) {
+                if (!sourceName || primary.variantOf) {
                     continue
                 }
                 for (let i=0; i<recordSignals.length; i++) {
-                    if (matchedSigs.includes(i)) {
+                    if (matchedSigs.includes(i) || recordSignals[i].variantOf !== sourceName) {
                         continue
                     }
-                    if (recordSignals[i].name.toLowerCase() === (sourceName + sfx).toLowerCase()) {
-                        // Store the channel with the setup's naming convention (primary.name + sfx)
-                        // so that mapMontageChannels can locate it via a predictable name lookup.
-                        this._channels.push(
-                            getChannel(i, {
-                                label: recordSignals[i].label,
-                                laterality: recordSignals[i].laterality,
-                                modality: recordSignals[i].modality,
-                                name: primary.name + sfx,
-                                polarity: recordSignals[i].displayPolarity,
-                                samplingRate: recordSignals[i].samplingRate,
-                                unit: recordSignals[i].unit,
-                            })
-                        )
-                        matchedSigs.push(i)
-                        break
-                    }
+                    this._channels.push(
+                        getChannel(i, {
+                            averaged: primary.averaged,
+                            label: primary.label,
+                            laterality: primary.laterality,
+                            modality: primary.modality,
+                            name: recordSignals[i].name,
+                            polarity: primary.displayPolarity,
+                            samplingRate: recordSignals[i].samplingRate,
+                            scale: primary.scale,
+                            unit: primary.unit,
+                            variantOf: primary.name,
+                        })
+                    )
+                    matchedSigs.push(i)
                 }
             }
             // Source channels missing from config.

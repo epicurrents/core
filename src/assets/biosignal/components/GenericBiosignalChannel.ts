@@ -83,12 +83,6 @@ const CONFIG_SCHEMA = {
 const SCOPE = "GenericBiosignalChannel"
 
 export default abstract class GenericBiosignalChannel extends GenericAsset implements BiosignalChannel {
-    /**
-     * Suffix that identifies original (pre-correction) channels.
-     * Set once at app startup from `CommonBiosignalSettings.correctedChannelSuffix`.
-     */
-    static correctedChannelSuffix = '_orig'
-
     protected _averaged: boolean
     protected _cursors = {
         horizontal: [] as BiosignalCursor[],
@@ -102,7 +96,6 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
         lowpass: null,
         notch: null,
     } as BiosignalChannelFilters
-    protected _isOriginal: boolean | undefined
     protected _label: string
     protected _laterality: BiosignalLaterality
     protected _markers: BiosignalChannelMarker[] = []
@@ -120,6 +113,7 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
     protected _triggerValue: number = 0
     #triggerValueTimeout = 0
     protected _unit: string
+    protected _variantOf: string | undefined
     protected _visible: boolean
 
     constructor (
@@ -136,10 +130,7 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
         this._label = label
         this._samplingRate = samplingRate
         this._averaged = averaged
-        this._isOriginal = extraProperties.isOriginal ?? (
-                            name.endsWith(GenericBiosignalChannel.correctedChannelSuffix)
-                            ? true : undefined
-                        )
+        this._variantOf = extraProperties.variantOf || undefined
         this._laterality = extraProperties.laterality || ''
         this._visible = visible
         this._unit = unit
@@ -228,13 +219,6 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
 
     get highpassFilter () {
         return this._filters.highpass
-    }
-
-    get isOriginal () {
-        return this._isOriginal
-    }
-    set isOriginal (value: boolean | undefined) {
-        this._setPropertyValue('isOriginal', value)
     }
 
     get label () {
@@ -362,6 +346,13 @@ export default abstract class GenericBiosignalChannel extends GenericAsset imple
     }
     set unit (value: string) {
         this._setPropertyValue('unit', value)
+    }
+
+    get variantOf () {
+        return this._variantOf
+    }
+    set variantOf (value: string | undefined) {
+        this._setPropertyValue('variantOf', value)
     }
 
     get visible () {

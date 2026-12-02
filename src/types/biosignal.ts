@@ -262,10 +262,14 @@ export interface BiosignalChannel {
     signal: Float32Array | null
     /** Unit of the signal on this channel (e.g. 'uV'). */
     unit: string
+    /**
+     * Name of the channel this one is a kept variant of: the same channel as another version of the recording had
+     * it. A variant takes no row of its own; it is drawn over the channel it names, among the channels it is listed
+     * with.
+     */
+    variantOf?: string
     /** Is this channel visible to the user. */
     visible: boolean
-    /** Is this channel an original (pre-correction) signal that should overlay its corrected counterpart. */
-    isOriginal?: boolean
     /**
      * Add the given `markers` to this channel.
      * @param markers - Markers to add to the channel.
@@ -419,10 +423,10 @@ export type BiosignalChannelProperties = {
     sensitivity?: number
     /** Physical unit identifier (such as `uV`). */
     unit?: string,
+    /** Name of the channel this one is a kept variant of; see `BiosignalChannel.variantOf`. */
+    variantOf?: string
     /** Should this channel be visible to the user. */
     visible?: boolean
-    /** Is this channel an original (pre-correction) signal that should overlay its corrected counterpart. */
-    isOriginal?: boolean
 }
 /**
  * A basic template for biosignal channel configurations.
@@ -2417,6 +2421,8 @@ export interface SetupChannel extends BiosignalChannelTemplate {
     index: number
     /** Set of reference channel indices; multiple channels will be averaged. */
     reference: DerivedChannelProperties
+    /** Name of the setup channel this one is a kept variant of; see `BiosignalChannel.variantOf`. */
+    variantOf?: string
 }
 /**
  * Operation used to compute a {@link SetupDerivation}'s samples from its inputs.

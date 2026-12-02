@@ -17,6 +17,7 @@ import {
     interpolateSignalValues,
     isContinuousSignal,
     mapMontageChannels,
+    markChannelVariants,
     partsNotCached,
     resampleSignal,
     resolveTrendEpochLength,
@@ -1952,6 +1953,96 @@ describe('Signal utilities', () => {
             expect(channels.map(c => c.name)).toEqual(['c4-m1'])
             const single = { channels: [setup.channels[0]] } as unknown as Parameters<typeof mapMontageChannels>[0]
             expect(Array.isArray(mapMontageChannels(single))).toBe(true)
+        })
+    })
+
+    describe('kept variants', () => {
+        const variantSetup = {
+            channels: [
+                { index: 0, label: 'Fp1', modality: 'eeg', name: 'fp1', samplingRate: 256, unit: 'uV' },
+                { index: 1, label: 'F3', modality: 'eeg', name: 'f3', samplingRate: 256, unit: 'uV' },
+                { index: 2, label: 'Fp1', modality: 'eeg', name: 'MISC_1', samplingRate: 256, unit: 'uV', variantOf: 'fp1' },
+            ],
+        } as unknown as Parameters<typeof mapMontageChannels>[0]
+        const derivation = (name: string, active: string, reference: string[]) => ({
+            active, label: name, laterality: '', modality: 'eeg', name, reference, unit: 'uV',
+        })
+        const mapped = (channels: ReturnType<typeof derivation>[], layout: number[]) => mapMontageChannels(variantSetup, {
+            channels,
+            channelSpacing: 1,
+            electrodes: ['fp1', 'f3'],
+            groupSpacing: 1,
+            isRaw: false,
+            layout,
+            yPadding: 1,
+        } as unknown as Parameters<typeof mapMontageChannels>[1])
+
+        it('marks the channels a source names and gives them the properties of their channel', () => {
+            const channels = [
+                { label: 'Fp1', laterality: 's', modality: 'eeg', name: 'Fp1' },
+                { label: 'MISC_1', laterality: '', modality: 'signal', name: 'MISC_1' },
+                { label: 'MISC_2', laterality: '', modality: 'signal', name: 'MISC_2' },
+            ]
+            const marked = markChannelVariants(channels, { MISC_1: 'Fp1' })
+            expect(marked[1]).toEqual({ label: 'Fp1', laterality: 's', modality: 'eeg', name: 'MISC_1', variantOf: 'Fp1' })
+            expect(marked[0]).toBe(channels[0])
+            expect(marked[2]).toBe(channels[2])
+        })
+
+        it('leaves a channel named as a variant of itself, of a variant or of an absent channel as it is', () => {
+            const channels = [
+                { label: 'Fp1', modality: 'eeg', name: 'Fp1' },
+                { label: 'MISC_1', modality: 'signal', name: 'MISC_1' },
+                { label: 'MISC_2', modality: 'signal', name: 'MISC_2' },
+                { label: 'MISC_3', modality: 'signal', name: 'MISC_3' },
+            ]
+            const marked = markChannelVariants(channels, { MISC_1: 'MISC_1', MISC_2: 'MISC_3', MISC_3: 'Cz' })
+            expect(marked).toEqual(channels)
+            expect(markChannelVariants(channels)).toBe(channels)
+        })
+
+        it('adds a channel derived from the variant, drawn at the offset of the one it varies', () => {
+            const channels = mapped([derivation('fp1-f3', 'fp1', ['f3']), derivation('f3', 'f3', [])], [2])
+            expect(channels.map(c => c.name)).toEqual(['fp1-f3', 'f3', 'fp1-f3:MISC_1'])
+            const [primary, plain, variant] = channels
+            expect(variant).toEqual(expect.objectContaining({ active: 2, label: 'fp1-f3', reference: [1], variantOf: 'fp1-f3' }))
+            expect(variant.offset).toEqual(primary.offset)
+            expect(primary.variantOf).toBeUndefined()
+            expect(plain.variantOf).toBeUndefined()
+        })
+
+        it('gives a variant no slot of its own in the layout', () => {
+            const withVariant = mapped([derivation('fp1', 'fp1', []), derivation('f3', 'f3', [])], [2])
+            const plainSetup = { channels: variantSetup.channels.slice(0, 2) } as typeof variantSetup
+            const without = mapMontageChannels(plainSetup, {
+                channels: [derivation('fp1', 'fp1', []), derivation('f3', 'f3', [])],
+                channelSpacing: 1,
+                electrodes: ['fp1', 'f3'],
+                groupSpacing: 1,
+                isRaw: false,
+                layout: [2],
+                yPadding: 1,
+            } as unknown as Parameters<typeof mapMontageChannels>[1])
+            expect(withVariant.slice(0, 2).map(c => c.offset)).toEqual(without.map(c => c.offset))
+        })
+
+        it('pairs a variant with its channel by name in a montage as recorded', () => {
+            const channels = mapMontageChannels(variantSetup)
+            expect(channels[2].variantOf).toBe('fp1')
+            expect(channels[2].offset).toEqual(channels[0].offset)
+            expect(channels[1].offset).not.toEqual(channels[0].offset)
+        })
+
+        it('reads nothing from a channel name', () => {
+            const named = {
+                channels: [
+                    { index: 0, label: 'Fp1', modality: 'eeg', name: 'fp1', samplingRate: 256, unit: 'uV' },
+                    { index: 1, label: 'Fp1_orig', modality: 'eeg', name: 'fp1_orig', samplingRate: 256, unit: 'uV' },
+                ],
+            } as unknown as Parameters<typeof mapMontageChannels>[0]
+            const channels = mapMontageChannels(named)
+            expect(channels.every(c => c.variantOf === undefined)).toBe(true)
+            expect(channels[1].offset).not.toEqual(channels[0].offset)
         })
     })
 })

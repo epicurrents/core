@@ -248,4 +248,46 @@ describe('GenericBiosignalSetup', () => {
             expect(setup.label).toBe('Loaded Label')
         })
     })
+
+    describe('kept variants', () => {
+        const signals = [
+            makeChannel('Fp1'),
+            makeChannel('F3'),
+            { ...makeChannel('MISC_1'), variantOf: 'Fp1' },
+        ]
+        const config = {
+            label: 'Variants',
+            channels: [
+                { name: 'fp1', label: 'Fp1', modality: 'eeg', laterality: 's', unit: 'uV', pattern: '.*' },
+                { name: 'f3', label: 'F3', modality: 'eeg', laterality: 's', unit: 'uV', pattern: '.*' },
+            ],
+        } as any
+
+        it('adds a variant with the properties of its channel, named as the source names it', () => {
+            const setup = new GenericBiosignalSetup('variants')
+            setup.loadConfig(signals, config)
+            expect(setup.channels.map(c => c.name)).toEqual(['fp1', 'f3', 'MISC_1'])
+            expect(setup.channels[2]).toEqual(expect.objectContaining({
+                index: 2, label: 'Fp1', laterality: 's', modality: 'eeg', unit: 'uV', variantOf: 'fp1',
+            }))
+            expect(setup.unmatchedSignals).toEqual([])
+        })
+
+        it('does not offer a variant to a pattern', () => {
+            const setup = new GenericBiosignalSetup('variants')
+            setup.loadConfig([signals[2], signals[0]], {
+                label: 'Variants',
+                channels: [{ name: 'any', label: 'Any', modality: 'eeg', pattern: '.*' }],
+            } as any)
+            expect(setup.channels[0]).toEqual(expect.objectContaining({ index: 1, name: 'any' }))
+            expect(setup.channels[1]).toEqual(expect.objectContaining({ index: 0, variantOf: 'any' }))
+        })
+
+        it('leaves a variant unmatched when the setup does not hold its channel', () => {
+            const setup = new GenericBiosignalSetup('variants')
+            setup.loadConfig(signals, { label: 'Variants', channels: [config.channels[1]] } as any)
+            expect(setup.channels.map(c => c.name)).toEqual(['f3'])
+            expect(setup.unmatchedSignals.map(c => c.name)).toEqual(['Fp1', 'MISC_1'])
+        })
+    })
 })

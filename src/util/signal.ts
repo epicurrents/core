@@ -344,17 +344,16 @@ export const calculateAmplitudeEnvelope = (
 export const calculateSignalOffsets = (
     channels: (BiosignalChannelProperties | MontageChannel)[],
     config?: ConfigChannelLayout,
-    correctedChannelSuffix = '_orig'
 ) => {
     // Check if this is an 'as recorded' montage. A config whose layout is absent or
     // not an array (it can arrive as a not-yet-populated or proxied value from the
     // host store, since this runs on the main thread outside the worker-commission
     // proxy guard) falls back to the raw 'as recorded' spacing rather than throwing.
     if (!config || config?.isRaw || !Array.isArray(config.layout)) {
-        // Separate original (pre-correction) overlay channels — they share their primary channel's layout slot.
+        // A kept variant shares the slot of the channel it is a variant of.
         const displayed = channels.filter(chan => shouldDisplayChannel(chan, true))
-        const layoutChannels = displayed.filter(chan => !chan.isOriginal)
-        const origChannels = displayed.filter(chan => chan.isOriginal)
+        const layoutChannels = displayed.filter(chan => !chan.variantOf)
+        const variantChannels = displayed.filter(chan => chan.variantOf)
         const layoutH = layoutChannels.length + 1
         // Single channel can take up all the space but multiple channels cannot cannot without overlapping
         // (if they are placed at equidistantly from each other and viewport top/bottom).
@@ -369,14 +368,10 @@ export const calculateSignalOffsets = (
             }
             i++
         }
-        for (const origChan of origChannels) {
-            if (!origChan.label) {
-                continue
-            }
-            const primaryLabel = origChan.label.slice(0, -correctedChannelSuffix.length)
-            const primary = layoutChannels.find(c => c.label === primaryLabel)
+        for (const variant of variantChannels) {
+            const primary = layoutChannels.find(c => c.name === variant.variantOf)
             if (primary?.offset && typeof primary.offset === 'object') {
-                origChan.offset = { ...primary.offset }
+                variant.offset = { ...primary.offset }
             }
         }
         return
@@ -400,9 +395,9 @@ export const calculateSignalOffsets = (
     // index and iterate it directly on the main thread.
     const configLayout = [...requiredConfig.layout]
     for (const group of configLayout) {
-        // Remove missing, hidden, and _orig overlay channels from the layout count.
+        // Remove missing and hidden channels and kept variants from the layout count.
         for (let i=nChanTotal; i<nChanTotal+group; i++) {
-            if (shouldDisplayChannel(channels[i], false) && !channels[i]?.isOriginal) {
+            if (shouldDisplayChannel(channels[i], false) && !channels[i]?.variantOf) {
                 nChannels++
             }
         }
@@ -410,7 +405,7 @@ export const calculateSignalOffsets = (
     }
     // Check if the number of non-meta channels matches the constructed layout.
     const nSignalChannels = channels.filter(
-        (chan) => { return (chan.modality && chan.modality !== 'meta' && chan.active !== -1) }
+        (chan) => { return (chan.modality && chan.modality !== 'meta' && chan.active !== -1 && !chan.variantOf) }
     ).length
     if (nChannels !== nSignalChannels) {
         Log.warn(`The number of channels does not match config layout.`, SCOPE)
@@ -446,7 +441,7 @@ export const calculateSignalOffsets = (
                 continue
             }
             chanIdx++
-            if (!shouldDisplayChannel(chan, false) || chan.isOriginal) {
+            if (!shouldDisplayChannel(chan, false) || chan.variantOf) {
                 continue
             }
             placed.push({ chan, group: i, height: groupHeight(i) })
@@ -484,17 +479,12 @@ export const calculateSignalOffsets = (
             Log.warn(`Metadata channel ${chan.label} has been included into visbile layout.`, SCOPE)
         }
     }
-    // Copy offsets from primary channels to their original-signal overlay counterparts.
-    // Primary label is derived by stripping the corrected-channel suffix from the overlay channel label.
+    // A kept variant takes the offset of the channel it is a variant of.
     for (const chan of channels) {
-        if (!chan.isOriginal) {
+        if (!chan.variantOf) {
             continue
         }
-        const primaryLabel = chan.label?.split(correctedChannelSuffix).join('').trim()
-        if (!primaryLabel) {
-            continue
-        }
-        const primary = channels.find(c => !c.isOriginal && c.label === primaryLabel)
+        const primary = channels.find(c => !c.variantOf && c.name === chan.variantOf)
         if (primary?.offset && typeof primary.offset === 'object') {
             chan.offset = { ...primary.offset }
         }
@@ -1236,7 +1226,6 @@ export const mapMontageChannels = (
     config?: {
         channels: SetupChannel[]
         channelSpacing: number
-        correctedChannelSuffix?: string
         electrodes: string[]
         groupHeights?: number[]
         groupSpacing: number
@@ -1273,7 +1262,7 @@ export const mapMontageChannels = (
             offset: props?.offset || 0.5,
             visible: visible,
             unit: props?.unit || '?',
-            isOriginal: props?.isOriginal,
+            variantOf: props?.variantOf,
         } as BiosignalChannelProperties
         return newChan
     }
@@ -1312,6 +1301,7 @@ export const mapMontageChannels = (
                     scale: chan.scale,
                     displayPolarity: chan.displayPolarity,
                     unit: chan.unit,
+                    variantOf: chan.variantOf,
                 })
             )
         }
@@ -1350,7 +1340,6 @@ export const mapMontageChannels = (
         let actSR = 0
         let actUnit = ''
         let active = null as number | DerivedChannelProperties | null
-        let isOrigChan = false
         for (const actProps of Array.isArray(chan.active) ? chan.active : [chan.active]) {
             const actIdx = Array.isArray(actProps) ? actProps[0] : actProps
             const actChan = channelMap[actIdx]
@@ -1431,9 +1420,6 @@ export const mapMontageChannels = (
                 chan.scale ||= actChan.scale
                 chan.unit ||= actChan.unit
             }
-            if (!isOrigChan && actChan.name?.endsWith(config?.correctedChannelSuffix || '_orig')) {
-                isOrigChan = true
-            }
         }
         const refs = [] as DerivedChannelProperties
         if (chan.reference.length) {
@@ -1472,7 +1458,6 @@ export const mapMontageChannels = (
                     getChannel({
                         label: chan.label,
                         name: chan.name,
-                        isOriginal: isOrigChan || undefined,
                     })
                 )
             } else {
@@ -1496,7 +1481,6 @@ export const mapMontageChannels = (
                         notchFilter: chan.notchFilter,
                         displayPolarity: chan.polarity,
                         unit: chan.unit || actUnit,
-                        isOriginal: isOrigChan || undefined,
                     })
                 )
             }
@@ -1519,18 +1503,19 @@ export const mapMontageChannels = (
                     notchFilter: chan.notchFilter,
                     displayPolarity: chan.polarity,
                     unit: chan.unit || actUnit,
-                    isOriginal: isOrigChan || undefined,
                 })
             )
         }
     }
-    // Auto-generate original-signal overlay channels for any channel whose active electrode has a
-    // corrected-suffix counterpart in the setup. This enables stacked display without requiring the
-    // original channels to be listed explicitly in the montage config.
-    const sfx = config?.correctedChannelSuffix || '_orig'
-    const origChannels = [] as BiosignalChannelProperties[]
+    // A montage channel whose active channel has a kept variant in the setup gains a second channel derived the same
+    // way from the variant, drawn over it. A reference with a variant of its own is taken from that variant, so the
+    // pair differ by the version alone; of several variants of one channel the first in the setup is used.
+    const variantOf = (setupChannel: SetupChannel) => {
+        return setup.channels.find(sc => sc.variantOf !== undefined && sc.variantOf === setupChannel.name)
+    }
+    const variantChannels = [] as BiosignalChannelProperties[]
     for (const chan of channels) {
-        if (chan.isOriginal || chan.active === NUMERIC_ERROR_VALUE) {
+        if (chan.variantOf || chan.active === NUMERIC_ERROR_VALUE) {
             continue
         }
         // Resolve the primary active electrode index (first active if derived from multiple).
@@ -1540,45 +1525,38 @@ export const mapMontageChannels = (
             continue
         }
         const primarySetupChan = setup.channels.find(sc => sc.index === activeIdx)
-        if (!primarySetupChan) {
+        const variantSetupChan = primarySetupChan && !primarySetupChan.variantOf
+                                 ? variantOf(primarySetupChan) : undefined
+        if (!variantSetupChan) {
             continue
         }
-        const origSetupChan = setup.channels.find(sc => sc.name === primarySetupChan.name + sfx)
-        if (!origSetupChan) {
-            continue
-        }
-        // Map reference channels — prefer the corrected-suffix version where available, keep primary otherwise.
-        const origRef = [] as DerivedChannelProperties
+        const variantRef = [] as DerivedChannelProperties
         for (const ref of ((chan.reference || []) as DerivedChannelProperties)) {
             const refIdx = Array.isArray(ref) ? ref[0] : ref
             const refSetupChan = setup.channels.find(sc => sc.index === refIdx)
-            if (!refSetupChan) {
-                origRef.push(ref)
-                continue
-            }
-            const origRefChan = setup.channels.find(sc => sc.name === refSetupChan.name + sfx)
-            if (origRefChan) {
-                origRef.push(Array.isArray(ref) ? [origRefChan.index, ref[1]] : origRefChan.index)
+            const refVariant = refSetupChan ? variantOf(refSetupChan) : undefined
+            if (refVariant) {
+                variantRef.push(Array.isArray(ref) ? [refVariant.index, ref[1]] : refVariant.index)
             } else {
-                origRef.push(ref)
+                variantRef.push(ref)
             }
         }
-        origChannels.push(getChannel({
+        variantChannels.push(getChannel({
             label: chan.label,
-            name: (chan.name || '') + sfx,
+            name: `${chan.name}:${variantSetupChan.name}`,
             modality: chan.modality,
             laterality: chan.laterality,
-            active: origSetupChan.index,
-            reference: origRef,
+            active: variantSetupChan.index,
+            reference: variantRef,
             averaged: chan.averaged,
             samplingRate: chan.samplingRate,
             scale: chan.scale,
             displayPolarity: chan.displayPolarity,
             unit: chan.unit,
-            isOriginal: true,
+            variantOf: chan.name,
         }))
     }
-    channels.push(...origChannels)
+    channels.push(...variantChannels)
     // Calculate signal offsets for the loaded channels.
     calculateSignalOffsets(
         channels,
@@ -1589,8 +1567,7 @@ export const mapMontageChannels = (
             isRaw: false,
             layout: config.layout || [],
             yPadding: config.yPadding || 1,
-        },
-        sfx
+        }
     )
     return convertToMontageChannel(...channels)
 }
@@ -1607,6 +1584,41 @@ export const mapSignalsToSamplingRates = (signals: Float32Array[], channels: Bio
     let i = 0
     return signals.map((sig) => {
         return { data: sig, samplingRate: channels[i++]?.samplingRate || 0 }
+    })
+}
+
+/**
+ * Mark the kept variants among the channels a source lists. A channel that `variants` names takes `variantOf` and the
+ * label, laterality and modality of the channel it is a variant of, since it is that channel in another version. A
+ * name that is not among the channels, a channel named as a variant of itself or of another variant, and a variant
+ * of a channel the source does not list are left as they are.
+ * @param channels - Channels as the source lists them.
+ * @param variants - Kept variants by name, each with the name of its channel; see `ConfigStudyLoader.channelVariants`.
+ * @returns The channels in their order, a marked channel as a copy.
+ */
+export const markChannelVariants = <T extends { label: string, laterality?: string, modality?: string, name: string }>(
+    channels: T[],
+    variants?: Record<string, string> | null
+): (T & { variantOf?: string })[] => {
+    if (!variants || typeof variants !== 'object') {
+        return channels
+    }
+    return channels.map((chan) => {
+        const target = Object.hasOwn(variants, chan.name) ? variants[chan.name] : undefined
+        if (typeof target !== 'string' || target === chan.name || Object.hasOwn(variants, target)) {
+            return chan
+        }
+        const primary = channels.find(c => c.name === target)
+        if (!primary) {
+            return chan
+        }
+        return {
+            ...chan,
+            label: primary.label,
+            laterality: primary.laterality,
+            modality: primary.modality,
+            variantOf: primary.name,
+        }
     })
 }
 

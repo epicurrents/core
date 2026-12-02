@@ -347,12 +347,6 @@ export type CommonBiosignalSettings = {
     }
     /** How many montages to precache. */
     precacheMontages?: number
-    /**
-     * Suffix appended to channel names that carry the original (pre-correction) signal.
-     * Channels whose name ends with this suffix are drawn behind their corrected counterpart
-     * at reduced opacity. Defaults to `'_orig'` when omitted.
-     */
-    correctedChannelSuffix?: string
     /////////////////////
     // Trend settings  //
     /////////////////////
@@ -479,8 +473,6 @@ export type ConfigBiosignalMontage = {
 export type ConfigBiosignalSetup = {
     /** Channel templates for raw channel properties. */
     channels: BiosignalChannelTemplate[]
-    /** Suffix that identifies original (pre-correction) channels; inherits from CommonBiosignalSettings. */
-    correctedChannelSuffix?: string
     /** Channel derivations that are precalculated and stored as source signals. */
     derivations?: BiosignalChannelDerivationTemplate[]
     /** Descriptive label for this montage. */
@@ -524,8 +516,6 @@ export type ConfigDatasetLoader = {
 }
 export type ConfigMapChannels = {
     channels: SetupChannel[]
-    /** Suffix that identifies original (pre-correction) channels; inherits from CommonBiosignalSettings. */
-    correctedChannelSuffix?: string
     channelSpacing: number
     electrodes: string[]
     /** Relative channel height per layout group; see `ConfigChannelLayout`. */
@@ -575,6 +565,13 @@ export type ConfigStudyContext = {
     name?: string
 }
 export type ConfigStudyLoader = UrlAccessOptions & {
+    /**
+     * The kept variants among a biosignal recording's signals: each key is the name of a signal that holds another
+     * channel's samples as an earlier version of the recording had them, and its value is the name of that channel.
+     * The names are the source's own, as its signals are listed. A signal named here is drawn with its channel, not
+     * as a channel of its own; see `BiosignalChannel.variantOf`.
+     */
+    channelVariants?: Record<string, string>
     collections?: { [key: string]: StudyContextCollection }
     /** Possible dataset to add the resource to. */
     dataset?: MediaDataset
