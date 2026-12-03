@@ -417,7 +417,7 @@ export interface SignalDataDecoder extends FileDecoder {
         range?: number,
         priorOffset?: number,
         returnRaw?: boolean
-    ): SignalDecodeResult | null
+    ): SignalDecodeResult<number[] | Float32Array> | null
 }
 /**
  * SignalDataEncoder provides methods for encoding signal data into a specific format.
@@ -578,10 +578,14 @@ export interface SignalDataWriter extends SignalProcessorCache {
 }
 /**
  * Result of decoding a signal part.
+ * @typeParam S - The type of one channel's time series.
  */
-export type SignalDecodeResult = {
-    /** Decoded signals as an array of channels each containing a time series of values. */
-    signals: number[][]
+export type SignalDecodeResult<S extends number[] | Float32Array = number[]> = {
+    /**
+     * Decoded signals as an array of channels each containing a time series of values. A `Float32Array` is handed
+     * over to the caller, who may keep and modify it, so a decoder never returns one it holds on to or reuses.
+     */
+    signals: S[]
     /** Possible events for the decoded signals. */
     events?: AnnotationEventTemplate[]
     /** Possible interruptions in the decoded signals. */

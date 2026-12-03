@@ -1234,14 +1234,18 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             // The decoded units' timing TALs are now known; advance the exploration frontier
             // (no-op unless the range is contiguous with the already-explored span).
             this._extendExploredUnits(exploredUnitStart, exploredUnitEnd)
-            // Construct a cache object to return the signal data in.
+            // Construct a cache object to return the signal data in. A decoded Float32Array is the decoder's to
+            // hand over, so it is used as it is; a plain array is converted.
             const cacheSignals = [] as SignalCachePart["signals"]
             for (let i=0; i<sigData.signals.length; i++) {
                 const sigSr = this._header.signals[i].samplingRate
                 const isAnnotation = this._header.signals[i].modality === 'annotation'
                                      ? true : false
+                const decoded = sigData.signals[i]
                 cacheSignals.push({
-                    data: isAnnotation ? new Float32Array() : new Float32Array(sigData.signals[i]),
+                    data: isAnnotation ? new Float32Array()
+                          : decoded instanceof Float32Array ? decoded
+                          : new Float32Array(decoded),
                     samplingRate: isAnnotation ? 0 : sigSr,
                 })
             }
@@ -1849,7 +1853,7 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             // does not land on a sample boundary: imperceptible at EEG rates, but a whole second
             // of a 1 Hz trend.
             const rangeSampleCount = Math.ceil((range[1] - range[0])*signalSr)
-            const signalForRange = new Float32Array(rangeSampleCount).fill(0.0)
+            const signalForRange = new Float32Array(rangeSampleCount)
             if (rangeStart === rangeEnd) {
                 // The whole range is interruption time.
                 responseSigs.signals.push({
@@ -1866,26 +1870,19 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             // overruns the array it is written into (`set` throws) or falls short of it, leaving a
             // zero datapoint at the end of the signal.
             const endSignalIndex = startSignalIndex + dataSampleCount
-            signalForRange.set(requestedSigs.signals[i].data.slice(startSignalIndex, endSignalIndex))
+            signalForRange.set(requestedSigs.signals[i].data.subarray(startSignalIndex, endSignalIndex))
             for (const intr of interruptions) {
                 const startPos = Math.round((intr.start - range[0])*signalSr)
+                // The two roundings can together run a datapoint past the response; the shift and the zeroing
+                // below both stop at its end.
                 const endPos = Math.min(
                     startPos + Math.round(intr.duration*signalSr),
                     startPos + signalForRange.length
                 )
-                // Move the existing array members upward.
-                const remainder = signalForRange.slice(
-                    startPos,
-                    startPos + signalForRange.length - endPos
-                )
-                if (endPos < signalForRange.length) {
-                    signalForRange.set(remainder, endPos)
-                }
+                // Move the datapoints from the gap's start upward to its end, dropping those pushed past the end.
+                signalForRange.copyWithin(endPos, startPos, startPos + signalForRange.length - endPos)
                 // Replace with zeroes.
-                signalForRange.set(
-                    new Float32Array(endPos - startPos).fill(0.0),
-                    startPos
-                )
+                signalForRange.fill(0, startPos, endPos)
             }
             responseSigs.signals.push({
                 data: signalForRange,

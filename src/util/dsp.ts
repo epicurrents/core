@@ -430,6 +430,21 @@ export class FFT {
 }
 
 /**
+ * Longest padded signal, in samples, that {@link SOSFilter.filtfilt} runs in its shared working buffer: 32 MB of
+ * doubles, about half an hour at 2048 Hz. A longer signal, such as a whole channel filtered for export, gets a buffer
+ * of its own that is released with the call, so the shared one never holds more than this.
+ */
+export const FILTFILT_SCRATCH_MAX_SAMPLES = 1 << 22
+
+/**
+ * Working buffer of {@link SOSFilter.filtfilt}, shared by every filter in this context and grown to the longest padded
+ * signal filtered so far, up to {@link FILTFILT_SCRATCH_MAX_SAMPLES}. Sharing it is safe because `filtfilt` runs to
+ * completion without yielding, so no two calls can hold it at once. Only a prefix is used per call, and its contents
+ * are stale from the previous call until written.
+ */
+let _filtfiltScratch = new Float64Array(0)
+
+/**
  * IIR filter runner using cascaded second-order sections (Direct Form II Transposed).
  *
  * Construct once with the output of a `butter*` function, then call
@@ -468,15 +483,16 @@ export class SOSFilter {
     }
 
     /**
-     * Apply the SOS filter to `signal` using Direct Form II Transposed.
-     * `zi` is a flat array of 2 state values per section (length = 2 × sections).
-     * Returns both the filtered output and the final filter state so the caller
-     * can use it as initial conditions for a subsequent pass (e.g. filtfilt).
+     * Apply the SOS filter to `signal` in place using Direct Form II Transposed. Each output sample depends only on
+     * its own input sample and the filter state, so overwriting the input as the pass advances is safe.
+     * `zi` is a flat array of 2 state values per section (length = 2 × sections) and is left unchanged.
+     * Returns the final filter state so the caller can use it as initial conditions for a subsequent pass
+     * (e.g. filtfilt).
      */
-    private _sosfilt (signal: Float64Array, zi: Float64Array): { out: Float64Array, finalState: Float64Array } {
+    private _sosfiltInPlace (signal: Float64Array, zi: Float64Array): Float64Array {
         const sos = this._sos
         const N = signal.length
-        const out = new Float64Array(N)
+        const out = signal
         const state = zi.slice()   // copy; zi is reused across sections
         for (let i = 0; i < N; i++) {
             let x = signal[i]
@@ -490,7 +506,7 @@ export class SOSFilter {
             }
             out[i] = x
         }
-        return { out, finalState: state }
+        return state
     }
 
     /**
@@ -505,7 +521,14 @@ export class SOSFilter {
         const sos = this._sos
         const npad = 3 * Math.max(sos.length * 2, 15)
         const n = signal.length
-        const padded = new Float64Array(n + 2 * npad)
+        const paddedLength = n + 2 * npad
+        if (paddedLength <= FILTFILT_SCRATCH_MAX_SAMPLES && _filtfiltScratch.length < paddedLength) {
+            _filtfiltScratch = new Float64Array(paddedLength)
+        }
+        // Both passes and the reversal between them run in place in this one buffer.
+        const padded = paddedLength > FILTFILT_SCRATCH_MAX_SAMPLES
+                       ? new Float64Array(paddedLength)
+                       : _filtfiltScratch.subarray(0, paddedLength)
         // Left padding: odd extension to minimise the forward-pass startup transient.
         for (let i = 0; i < npad; i++) {
             padded[i] = 2 * signal[0] - signal[Math.min(npad - i, n - 1)]
@@ -516,22 +539,22 @@ export class SOSFilter {
         // backward pass as an initial DC state. When the backward pass then hits the
         // near-zero LP output of the actual signal, it sees a large step that creates
         // an end transient. Zero padding keeps the backward-pass DC at zero throughout.
-        // (Right padding is zero-initialised by Float64Array; no loop needed.)
+        // The shared buffer still holds the previous call's samples, so the zeros have to be written.
+        padded.fill(0, npad + n)
 
         // Compute DC steady-state initial conditions per section.
         const zi = this._dcInitialConditions(signal[0])
         // Forward pass — capture the final filter state for use as backward-pass IC.
-        const { out: fwd, finalState: zfFwd } = this._sosfilt(padded, zi)
+        const zfFwd = this._sosfiltInPlace(padded, zi)
         // Reverse.
-        const rev = new Float64Array(fwd.length)
-        for (let i = 0; i < fwd.length; i++) rev[i] = fwd[fwd.length - 1 - i]
+        padded.reverse()
         // Backward pass: use the forward pass's exact final state. The right padding
-        // is zero so fwd ends near zero, and zfFwd reflects that — giving the backward
-        // pass initial conditions that match what it's about to process.
-        const { out: bwd } = this._sosfilt(rev, zfFwd)
+        // is zero so the forward output ends near zero, and zfFwd reflects that — giving
+        // the backward pass initial conditions that match what it's about to process.
+        this._sosfiltInPlace(padded, zfFwd)
         // Reverse result and extract centre.
         const out = new Float32Array(n)
-        for (let i = 0; i < n; i++) out[i] = bwd[bwd.length - 1 - npad - i]
+        for (let i = 0; i < n; i++) out[i] = padded[paddedLength - 1 - npad - i]
         return out
     }
 
@@ -540,8 +563,8 @@ export class SOSFilter {
      */
     simulate (signal: Float32Array): Float32Array {
         const arr = new Float64Array(signal)
-        const { out: flt } = this._sosfilt(arr, this._dcInitialConditions(signal[0]))
-        return new Float32Array(flt)
+        this._sosfiltInPlace(arr, this._dcInitialConditions(signal[0]))
+        return new Float32Array(arr)
     }
 }
 

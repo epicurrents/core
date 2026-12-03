@@ -1005,6 +1005,14 @@ describe('Signal utilities', () => {
             expect(componentAmplitude(filtered, 10)).toBeLessThan(1 * 1.5e-4 * 4)
         })
 
+        it('should return an array of its own whether or not a filter ran', () => {
+            const signal = twoToneSignal()
+            for (const [hp, lp, nf] of [[0, 0, 0], [30, 0, 0], [0, 30, 0], [1, 30, 50], [0, 0, sampleRate]]) {
+                const filtered = filterSignal(signal, sampleRate, hp, lp, nf)
+                expect(filtered.buffer).not.toBe(signal.buffer)
+            }
+        })
+
         it('should not apply a notch at or above the Nyquist frequency', () => {
             // Such a design prewarps past π/2 and yields an empty cascade, which passes the signal
             // through unchanged — the caller must not be told it was filtered.

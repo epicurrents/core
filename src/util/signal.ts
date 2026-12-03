@@ -756,6 +756,7 @@ export const fftAnalysis = (signal: Float32Array, samplingRate: number): FftAnal
  * When both hp and lp are set, a single bandpass pass is used instead of two
  * sequential passes — roughly halving the compute time vs. the old approach.
  * Notch uses a 6th-order LP-prototype bandstop (Q ≈ 10).
+ * The returned array never shares memory with `signal`, except when `fs` is zero or `signal` is empty.
  */
 export const filterSignal = (
     signal: Float32Array,
@@ -767,6 +768,8 @@ export const filterSignal = (
     if (!fs || !signal.length) {
         return signal
     }
+    // Every filter pass returns a new array, so the input is copied at the end only when no pass ran.
+    const input = signal
     // Clamp both cutoffs to valid range (strictly inside 0 … Nyquist).
     if (lp) {
         lp = Math.min(lp, fs / 2 - 0.1)
@@ -838,7 +841,7 @@ export const filterSignal = (
             ).filtfilt(signal)
         }
     }
-    return new Float32Array(signal)
+    return signal === input ? new Float32Array(signal) : signal
 }
 
 /**

@@ -5,6 +5,7 @@ import {
     butterHighpass,
     butterBandpass,
     butterBandstop,
+    FILTFILT_SCRATCH_MAX_SAMPLES,
     SOSFilter,
     type Biquad,
 } from '../../src/util/dsp'
@@ -551,5 +552,122 @@ describe('SOSFilter', () => {
             // After initial transient the output settles to ≈ 1.
             expect(out[511]).toBeCloseTo(1, 2)
         })
+    })
+})
+
+describe('SOSFilter.filtfilt working buffer', () => {
+    const FS = 256
+
+    /** The filtfilt algorithm with a fresh array at every stage, as the reference the shared buffer must reproduce. */
+    function referenceFiltfilt (sos: Biquad[], signal: Float32Array): Float32Array {
+        const sosfilt = (input: Float64Array, zi: Float64Array) => {
+            const out = new Float64Array(input.length)
+            const state = zi.slice()
+            for (let i = 0; i < input.length; i++) {
+                let x = input[i]
+                for (let s = 0; s < sos.length; s++) {
+                    const [b0, b1, b2, a1, a2] = sos[s]
+                    const y = b0 * x + state[s * 2]
+                    state[s * 2] = b1 * x - a1 * y + state[s * 2 + 1]
+                    state[s * 2 + 1] = b2 * x - a2 * y
+                    x = y
+                }
+                out[i] = x
+            }
+            return { out, state }
+        }
+        const zi = new Float64Array(sos.length * 2)
+        let level = signal[0]
+        for (let s = 0; s < sos.length; s++) {
+            const [b0, b1, b2, a1, a2] = sos[s]
+            const denom = 1 + a1 + a2
+            const g = Math.abs(denom) > 1e-12 ? (b0 + b1 + b2) / denom : 0
+            zi[s * 2] = (b1 + b2 - (a1 + a2) * b0) / (denom || 1) * level
+            zi[s * 2 + 1] = (b2*(1 + a1) - a2*(b0 + b1)) / (denom || 1) * level
+            level = g * level
+        }
+        const n = signal.length
+        const npad = 3 * Math.max(sos.length * 2, 15)
+        const padded = new Float64Array(n + 2 * npad)
+        for (let i = 0; i < npad; i++) {
+            padded[i] = 2 * signal[0] - signal[Math.min(npad - i, n - 1)]
+        }
+        for (let i = 0; i < n; i++) {
+            padded[npad + i] = signal[i]
+        }
+        const fwd = sosfilt(padded, zi)
+        const rev = new Float64Array(fwd.out.length)
+        for (let i = 0; i < rev.length; i++) {
+            rev[i] = fwd.out[rev.length - 1 - i]
+        }
+        const bwd = sosfilt(rev, fwd.state).out
+        const out = new Float32Array(n)
+        for (let i = 0; i < n; i++) {
+            out[i] = bwd[bwd.length - 1 - npad - i]
+        }
+        return out
+    }
+
+    /** A deterministic broadband signal with a baseline, so neither the padding nor the edges are trivial. */
+    function noisy (length: number, seed: number): Float32Array {
+        const s = new Float32Array(length)
+        let x = seed
+        for (let i = 0; i < length; i++) {
+            x = (x * 1103515245 + 12345) % 2147483648
+            s[i] = 40 + 30 * Math.sin(i / 7) + (x / 2147483648 - 0.5) * 20
+        }
+        return s
+    }
+
+    const designs: [string, Biquad[]][] = [
+        ['highpass', butterHighpass(4, 1, FS)],
+        ['lowpass', butterLowpass(4, 30, FS)],
+        ['bandstop', butterBandstop(6, 47.5, 52.5, FS)],
+    ]
+
+    for (const [name, sos] of designs) {
+        it(`${name} output is bit-identical to the reference`, () => {
+            const signal = noisy(3000, 7)
+            expect(new SOSFilter(sos).filtfilt(signal)).toEqual(referenceFiltfilt(sos, signal))
+        })
+    }
+
+    it('a shorter call after a longer one is unaffected by what the longer call left in the buffer', () => {
+        const [, sos] = designs[1]
+        const filter = new SOSFilter(sos)
+        filter.filtfilt(noisy(20000, 3))
+        const short = noisy(500, 11)
+        expect(filter.filtfilt(short)).toEqual(referenceFiltfilt(sos, short))
+    })
+
+    it('filters sharing the buffer give the same output as when run alone', () => {
+        const signal = noisy(2000, 5)
+        const expected = designs.map(([, sos]) => referenceFiltfilt(sos, signal))
+        const outputs = designs.map(([, sos]) => new SOSFilter(sos).filtfilt(signal))
+        expect(outputs).toEqual(expected)
+    })
+
+    it('filters a signal longer than the shared buffer may grow to, and the buffer still serves shorter ones', () => {
+        const [, sos] = designs[1]
+        const filter = new SOSFilter(sos)
+        const long = noisy(FILTFILT_SCRATCH_MAX_SAMPLES + 1, 17)
+        // Compared as bytes: element-wise equality over four million samples is slower than the filtering itself.
+        const bytes = (signal: Float32Array) => Buffer.from(signal.buffer, signal.byteOffset, signal.byteLength)
+        expect(bytes(filter.filtfilt(long)).equals(bytes(referenceFiltfilt(sos, long)))).toBe(true)
+        const short = noisy(700, 19)
+        expect(filter.filtfilt(short)).toEqual(referenceFiltfilt(sos, short))
+    }, 30000)
+
+    it('returns an array of its own, leaving the input unchanged', () => {
+        const [, sos] = designs[0]
+        const filter = new SOSFilter(sos)
+        const signal = noisy(1000, 9)
+        const copy = signal.slice()
+        const first = filter.filtfilt(signal)
+        const kept = first.slice()
+        filter.filtfilt(noisy(4000, 13))
+        expect(signal).toEqual(copy)
+        expect(first).toEqual(kept)
+        expect(first.buffer).not.toBe(signal.buffer)
     })
 })

@@ -111,6 +111,9 @@ class TestSignalReader extends GenericSignalReader {
     testReadPartFromFile(startFrom: number, dataLength: number) {
         return this._readPartFromFile(startFrom, dataLength)
     }
+    testReadSignalPart(start: number, end: number) {
+        return this._readSignalPart(start, end, false)
+    }
 }
 
 describe('GenericSignalReader', () => {
@@ -407,6 +410,38 @@ describe('GenericSignalReader', () => {
         })
     })
 
+    describe('_readSignalPart with the decoded signals', () => {
+        // Two seconds of two signals in 1 s units of 8 bytes; the decoder stands in for the format.
+        const makeReader = (decoded: (number[] | Float32Array)[]) => {
+            const reader = new TestSignalReader()
+            reader.testDataOffset = 0
+            reader.testDataUnitDuration = 1
+            reader.testDataUnitSize = 8
+            reader.testDataUnitCount = 2
+            reader.testTotalDataLength = 2
+            reader.testTotalRecordingLength = 2
+            reader.testHeader = {
+                signals: [{ modality: 'eeg', samplingRate: 2 }, { modality: 'eeg', samplingRate: 2 }],
+            }
+            reader.testFile = { data: new File([new Uint8Array(16)], 'part.bin'), dataLength: 2, length: 2, start: 0 }
+            reader.testDecoder = { decodeData: vi.fn().mockReturnValue({ signals: decoded }) }
+            return reader
+        }
+
+        it('keeps a decoded Float32Array as it is', async () => {
+            const decoded = [new Float32Array([1, 2, 3, 4]), new Float32Array([5, 6, 7, 8])]
+            const part = await makeReader(decoded).testReadSignalPart(0, 2)
+            expect(part?.signals[0].data).toBe(decoded[0])
+            expect(part?.signals[1].data).toBe(decoded[1])
+        })
+
+        it('converts a decoded plain array', async () => {
+            const part = await makeReader([[1, 2, 3, 4], [5, 6, 7, 8]]).testReadSignalPart(0, 2)
+            expect(part?.signals[0].data).toBeInstanceOf(Float32Array)
+            expect(Array.from(part!.signals[1].data)).toEqual([5, 6, 7, 8])
+        })
+    })
+
     describe('getSignals', () => {
         it('should return null when cache not set up', async () => {
             const reader = new TestSignalReader()
@@ -485,6 +520,38 @@ describe('GenericSignalReader', () => {
             const reader = makeReader([{ data: ramp(4000), samplingRate: 256 }])
             const result = await reader.getSignals([0, 10])
             expect(result?.signals[0].data.length).toBe(2560)
+        })
+
+        it('splices the gaps of a discontinuous recording in as zeros', async () => {
+            const reader = makeReader([{ data: ramp(100), samplingRate: 1 }, { data: ramp(400), samplingRate: 4 }])
+            // Gaps of 2 s at cache time 5 and of 1.5 s at cache time 8, which is recording time 10.
+            reader.addNewInterruptions(new Map([[5, 2], [8, 1.5]]))
+            const result = await reader.getSignals([3, 14])
+            // At 1 Hz the 1.5 s gap covers the datapoints at 10 and 11 s, and the data resumes on the next one.
+            expect(Array.from(result!.signals[0].data)).toEqual([4, 5, 0, 0, 6, 7, 8, 0, 0, 9, 10])
+            const fast = Array.from(result!.signals[1].data)
+            expect(fast).toHaveLength(44)
+            expect(fast.slice(0, 8)).toEqual([13, 14, 15, 16, 17, 18, 19, 20])
+            expect(fast.slice(8, 16).every(v => v === 0)).toBe(true)
+            expect(fast.slice(16, 28)).toEqual([21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
+            expect(fast.slice(28, 34).every(v => v === 0)).toBe(true)
+            expect(fast.slice(34)).toEqual([33, 34, 35, 36, 37, 38, 39, 40, 41, 42])
+        })
+
+        it('returns a range lying wholly inside a gap as zeros', async () => {
+            const reader = makeReader([{ data: ramp(100), samplingRate: 1 }])
+            reader.addNewInterruptions(new Map([[5, 10]]))
+            const result = await reader.getSignals([6, 9])
+            expect(Array.from(result!.signals[0].data)).toEqual([0, 0, 0])
+        })
+
+        it('clips a gap whose rounded end runs past the response', async () => {
+            // At 1 Hz the gap's start rounds up from 0.5 and its length up from 1.5, together one datapoint more
+            // than the two the range holds.
+            const reader = makeReader([{ data: ramp(100), samplingRate: 1 }])
+            reader.addNewInterruptions(new Map([[0.5, 1.5]]))
+            const result = await reader.getSignals([0, 2])
+            expect(Array.from(result!.signals[0].data)).toEqual([1, 0])
         })
 
         it('counts each channel at its own sampling rate', async () => {
