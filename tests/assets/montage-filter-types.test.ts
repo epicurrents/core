@@ -64,7 +64,8 @@ const channel = (modality: string): MontageChannel => ({
 
 class TestMontageProcessor extends MontageProcessor {
     derive (signals: Float32Array[]) {
-        return this._derivePartFromInput(0, DATA_SECONDS, 0, DATA_SECONDS, signals)
+        const input = this._copyInput(0, DATA_SECONDS, 0, DATA_SECONDS, signals)
+        return this._derivePartFromInput(0, DATA_SECONDS, 0, DATA_SECONDS, input)
     }
     setRecordingExtent () {
         this._totalDataLength = DATA_SECONDS

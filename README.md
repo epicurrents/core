@@ -112,7 +112,7 @@ The event bus (`app.eventBus`, also `window.__EPICURRENTS__.EVENT_BUS`) carries 
 
 ## Testing
 
-Vitest suites live in [tests/](tests/), mirroring [src/](src/). Four of them run against real `SharedArrayBuffer` instances: [BiosignalMutex.test.ts](tests/assets/BiosignalMutex.test.ts), [memory-rearrange.test.ts](tests/assets/memory-rearrange.test.ts), [window-epoch.test.ts](tests/assets/window-epoch.test.ts), and [montage-validated-read.test.ts](tests/assets/montage-validated-read.test.ts), which covers the optimistic epoch-validated read the montage derives from live window views with, taking no lock. Run a single file with `npx vitest run tests/<path>`.
+Vitest suites live in [tests/](tests/), mirroring [src/](src/). Four of them run against real `SharedArrayBuffer` instances: [BiosignalMutex.test.ts](tests/assets/BiosignalMutex.test.ts), [memory-rearrange.test.ts](tests/assets/memory-rearrange.test.ts), [window-epoch.test.ts](tests/assets/window-epoch.test.ts), and [montage-validated-read.test.ts](tests/assets/montage-validated-read.test.ts), which covers the montage's optimistic read: it copies its input out of the live window views without taking a lock and validates the copy against the window epoch. Run a single file with `npx vitest run tests/<path>`.
 
 ## Contributing
 

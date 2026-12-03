@@ -55,7 +55,8 @@ class TestMontageProcessor extends MontageProcessor {
     derive (signals: Float32Array[]) {
         this._totalDataLength = DATA_SECONDS
         this._totalRecordingLength = DATA_SECONDS
-        return this._derivePartFromInput(0, DATA_SECONDS, 0, DATA_SECONDS, signals)
+        const input = this._copyInput(0, DATA_SECONDS, 0, DATA_SECONDS, signals)
+        return this._derivePartFromInput(0, DATA_SECONDS, 0, DATA_SECONDS, input)
     }
 }
 

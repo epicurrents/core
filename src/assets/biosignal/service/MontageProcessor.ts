@@ -43,6 +43,17 @@ import { IOMutex, type MutexExportProperties } from 'asymmetric-io-mutex'
 
 const SCOPE = "MontageProcessor"
 
+/**
+ * The input samples a derivation reads. `signals[i]` holds input signal `i` from window sample `offsets[i]` on, so
+ * window sample `n` of the signal is `signals[i][n - offsets[i]]`, and `lengths[i]` is the signal's length in the
+ * window, where reads are clamped.
+ */
+type DerivationInput = {
+    lengths: number[]
+    offsets: number[]
+    signals: Float32Array[]
+}
+
 export default class MontageProcessor extends GenericSignalReader implements SignalDataReader {
     protected _channels = [] as MontageChannel[]
     protected _filters = {
@@ -50,6 +61,12 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         lowpass: 0,
         notch: 0,
     } as BiosignalFilters
+    /**
+     * One buffer per input signal that a shared-memory read copies its samples into before deriving from them. Each
+     * grows to the widest span read and is reused by every later read, so reads leave no garbage behind. A read copies
+     * and derives without yielding, which is what lets every read share them.
+     */
+    protected _inputScratch = [] as Float32Array[]
     /**
      * Outbound message sender. In a real worker this is the global `postMessage`, which routes
      * straight to the parent thread. When the processor is constructed inside a worker substitute
@@ -97,17 +114,102 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     }
 
     /**
-     * Derive montage signals for the given part from one epoch-validated view of the input
-     * window. Synchronous by design: on the SAB path the caller reads the window epoch before
-     * calling and re-checks it on the returned part, discarding the result if a mutation landed
-     * mid-derivation — introducing an await here would widen that race window and break the
-     * validation. The caller supplies the window bounds and per-channel signal views it read
-     * together with the entry epoch.
+     * Index of the input signal a channel's samples are counted from: its first active signal.
+     * @param chan - The montage channel.
+     */
+    protected _activeIndex (chan: MontageChannel) {
+        return Array.isArray(chan.active)
+            ? Array.isArray(chan.active[0])
+                ? chan.active[0][0]
+                : chan.active[0]
+            : chan.active
+    }
+
+    /**
+     * Copy the input samples a derivation of the part will read into the scratch buffers. Only the samples within the
+     * filter-padded part of each displayed channel are copied, for its active and reference signals; nothing else is
+     * read. Synchronous, so the window epoch can bracket the copy alone and the derivation then runs on the copy
+     * however long it takes.
      * @param start - Part start in seconds of recording time (included).
      * @param end - Part end in seconds of recording time (excluded).
-     * @param inputRangeStart - Input window range start (in data units) read with the same entry epoch as `SIGNALS`.
-     * @param inputRangeEnd - Input window range end (in data units) read with the same entry epoch as `SIGNALS`.
-     * @param SIGNALS - Per-channel updated-range signal views read with the same entry epoch.
+     * @param inputRangeStart - Input window range start (in data units) read with the same entry epoch as `signals`.
+     * @param inputRangeEnd - Input window range end (in data units) read with the same entry epoch as `signals`.
+     * @param signals - Per-signal live window views read with the same entry epoch.
+     * @param config - Additional configuration (optional).
+     */
+    protected _copyInput (
+        start: number,
+        end: number,
+        inputRangeStart: number,
+        inputRangeEnd: number,
+        signals: Float32Array[],
+        config?: ConfigChannelFilter,
+    ): DerivationInput {
+        const lengths = signals.map(sig => sig.length)
+        const offsets = new Array<number>(signals.length).fill(0)
+        const copies = new Array<Float32Array>(signals.length).fill(new Float32Array())
+        const span = this._partSpan(start, end, inputRangeStart, inputRangeEnd)
+        if (!span) {
+            return { lengths, offsets, signals: copies }
+        }
+        const spanStarts = new Array<number>(signals.length).fill(Infinity)
+        const spanEnds = new Array<number>(signals.length).fill(0)
+        for (const chan of this._requestedChannels(config)) {
+            if (!shouldDisplayChannel(chan, false, this._settings)) {
+                continue
+            }
+            const activeLen = lengths[this._activeIndex(chan)] || 0
+            if (!activeLen) {
+                continue
+            }
+            const { filterStart, filterEnd } = getFilterPadding(
+                [span[0] - inputRangeStart, span[1] - inputRangeStart],
+                activeLen,
+                chan,
+                this._settings,
+                this._filters
+            )
+            // The derivation reads within the padded part and clamps each read to the active signal's samples, so the
+            // first and last of them stand in for any padding past the window edges.
+            const readStart = Math.min(Math.max(filterStart, 0), activeLen - 1)
+            const readEnd = Math.max(Math.min(filterEnd, activeLen), readStart + 1)
+            const inputs = [
+                ...(Array.isArray(chan.active) ? chan.active : [chan.active]),
+                ...chan.reference,
+            ].map(sig => (Array.isArray(sig) ? sig[0] : sig))
+            for (const i of inputs) {
+                // A missing signal is named by an index outside the window, and the derivation reads nothing for it.
+                if (!(i >= 0 && i < signals.length)) {
+                    continue
+                }
+                spanStarts[i] = Math.min(spanStarts[i], readStart, lengths[i])
+                spanEnds[i] = Math.max(spanEnds[i], Math.min(readEnd, lengths[i]))
+            }
+        }
+        for (let i=0; i<signals.length; i++) {
+            const size = spanEnds[i] - spanStarts[i]
+            if (!(size > 0)) {
+                continue
+            }
+            if (!this._inputScratch[i] || this._inputScratch[i].length < size) {
+                this._inputScratch[i] = new Float32Array(size)
+            }
+            this._inputScratch[i].set(signals[i].subarray(spanStarts[i], spanEnds[i]))
+            offsets[i] = spanStarts[i]
+            copies[i] = this._inputScratch[i].subarray(0, size)
+        }
+        return { lengths, offsets, signals: copies }
+    }
+
+    /**
+     * Derive montage signals for the given part from input samples that cannot change under it: copies the caller
+     * validated against the window epoch, or a cache no other thread writes. Synchronous, because the copies live in
+     * the shared scratch buffers and another read may refill them as soon as this one yields.
+     * @param start - Part start in seconds of recording time (included).
+     * @param end - Part end in seconds of recording time (excluded).
+     * @param inputRangeStart - Input window range start (in data units) the input was read with.
+     * @param inputRangeEnd - Input window range end (in data units) the input was read with.
+     * @param input - The input samples, positioned in the window by their offsets.
      * @param config - Additional configuration (optional).
      * @returns The derived part, or a view-anchored empty part when the range is outside the window.
      */
@@ -116,32 +218,15 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         end: number,
         inputRangeStart: number,
         inputRangeEnd: number,
-        SIGNALS: Float32Array[],
+        input: DerivationInput,
         config?: ConfigChannelFilter,
     ): SignalCachePart {
-        // Clamp range to actual cached bounds.
-        const cacheStart = Math.max(
-            0,
-            inputRangeStart,
-            this._recordingTimeToCacheTime(start)
-        )
-        const cacheEnd = Math.min(
-            this._recordingTimeToCacheTime(
-                Math.min(end, this._totalRecordingLength)
-            ),
-            inputRangeEnd
-        )
-        // When the requested view lies outside the currently cached window, the two clamps above
-        // cross over: `cacheStart` is pulled UP to `inputRangeStart` while `cacheEnd` is pulled
-        // DOWN to the view's converted end (which is below `inputRangeStart`), so cacheStart >
-        // cacheEnd. Feeding that inverted range to `getInterruptions` logs a hard error and the
-        // whole part fails. Return an empty (but valid, view-anchored) part instead — the cache
-        // window has moved off the view and the correct data is simply not resident yet. This is
-        // normal transiently during a slide; a persistent occurrence means the window is
-        // mis-centred (see the rolling-window sizing invariant in GenericSignalReader).
-        if (cacheEnd <= cacheStart) {
+        const span = this._partSpan(start, end, inputRangeStart, inputRangeEnd)
+        if (!span) {
             return this._emptyPartFor(start, end)
         }
+        const [cacheStart, cacheEnd] = span
+        const { lengths: LENGTHS, offsets: OFFSETS, signals: SIGNALS } = input
         const relStart = cacheStart - inputRangeStart
         const relEnd = cacheEnd - inputRangeStart
         /** This holds the derived signals. */
@@ -156,21 +241,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         // for different samples whenever their padding, rate or interruption adjustment differed.
         const avgMap = [] as number[]
         let avgMapRefs = ''
-        // Filter channels, if needed.
-        const channels = (config?.include?.length || config?.exclude?.length)
-                       ? [] as MontageChannel[] : this._channels
-        // Prioritize include -> only process those channels.
-        if (config?.include?.length) {
-            for (const c of config.include) {
-                channels.push(this._channels[c])
-            }
-        } else if (config?.exclude?.length) {
-            for (let i=0; i<this._channels.length; i++) {
-                if (config.exclude.indexOf(i) === -1) {
-                    channels.push(this._channels[i])
-                }
-            }
-        }
+        const channels = this._requestedChannels(config)
         const padding = this._settings.filterPaddingSeconds || 0
         // Check for possible interruptions in this range.
         const filterRangeStart = Math.max(cacheStart - padding, 0)
@@ -200,13 +271,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             // The same resolution `shouldFilterSignal` decides by, so the filters applied are the ones that made it
             // decide to filter: a recording default reaches a channel only for the types configured to take it.
             const { highpass, lowpass, notch } = getChannelFilters(chan, this._filters, this._settings)
-            const activeLen = SIGNALS[
-                Array.isArray(chan.active)
-                    ? Array.isArray(chan.active[0])
-                        ? chan.active[0][0]
-                        : chan.active[0]
-                    : chan.active
-            ]?.length || 0
+            const activeLen = LENGTHS[this._activeIndex(chan)] || 0
             // Get filter padding for the channel ignoring possible interruptions.
             const {
                 filterLen,
@@ -268,9 +333,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             // Check that active signal and all reference signals have the same length.
             const refs = [] as DerivedChannelProperties
             for (const ref of chan.reference) {
-                const refLen = SIGNALS[
-                    Array.isArray(ref) ? ref[0] : ref
-                ]?.length || 0
+                const refLen = LENGTHS[Array.isArray(ref) ? ref[0] : ref] || 0
                 if (activeLen === refLen) {
                     refs.push(ref)
                 }
@@ -302,20 +365,22 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                     // The reference is the weighted mean of its signals, so a single reference electrode is taken
                     // as it is whatever its weight, and weights only set the electrodes' shares of an average.
                     for (const ref of refs) {
-                        refAvg += Array.isArray(ref) ? SIGNALS[ref[0]][sn]*ref[1] : SIGNALS[ref][sn]
+                        refAvg += Array.isArray(ref)
+                                  ? SIGNALS[ref[0]][sn - OFFSETS[ref[0]]]*ref[1]
+                                  : SIGNALS[ref][sn - OFFSETS[ref]]
                     }
                     refAvg = refWeightSum ? refAvg/refWeightSum : 0
                     if (refs.length > 1) {
                         avgMap[sn] = refAvg
                     }
                 }
-                let actAvg = Array.isArray(chan.active) ? 0 : SIGNALS[chan.active][sn]
+                let actAvg = Array.isArray(chan.active) ? 0 : SIGNALS[chan.active][sn - OFFSETS[chan.active]]
                 if (Array.isArray(chan.active)) {
                     // Calculate the average of all active signals.
                     for (const act of chan.active) {
                         const actWeight = Array.isArray(act) ? act[1] : 1
                         const actIndex = Array.isArray(act) ? act[0] : act
-                        actAvg += SIGNALS[actIndex][sn]*actWeight
+                        actAvg += SIGNALS[actIndex][sn - OFFSETS[actIndex]]*actWeight
                     }
                     actAvg /= chan.active.length
                 }
@@ -399,6 +464,54 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     }
 
     /**
+     * The part clamped to the input window, as `[start, end]` in cache time, or `null` when no part of it is resident.
+     * @param start - Part start in seconds of recording time (included).
+     * @param end - Part end in seconds of recording time (excluded).
+     * @param inputRangeStart - Input window range start (in data units).
+     * @param inputRangeEnd - Input window range end (in data units).
+     */
+    protected _partSpan (start: number, end: number, inputRangeStart: number, inputRangeEnd: number) {
+        const cacheStart = Math.max(
+            0,
+            inputRangeStart,
+            this._recordingTimeToCacheTime(start)
+        )
+        const cacheEnd = Math.min(
+            this._recordingTimeToCacheTime(
+                Math.min(end, this._totalRecordingLength)
+            ),
+            inputRangeEnd
+        )
+        // When the requested view lies outside the currently cached window, the two clamps above
+        // cross over: `cacheStart` is pulled UP to `inputRangeStart` while `cacheEnd` is pulled
+        // DOWN to the view's converted end (which is below `inputRangeStart`), so cacheStart >
+        // cacheEnd. Feeding that inverted range to `getInterruptions` logs a hard error and the
+        // whole part fails, so it reads as nothing resident — the cache window has moved off the
+        // view and the correct data is simply not there yet. This is normal transiently during a
+        // slide; a persistent occurrence means the window is mis-centred (see the rolling-window
+        // sizing invariant in GenericSignalReader).
+        if (cacheEnd <= cacheStart) {
+            return null
+        }
+        return [cacheStart, cacheEnd] as [number, number]
+    }
+
+    /**
+     * The montage channels a request asks for, in request order. An include list names the whole result; without one,
+     * an exclude list removes channels from the montage's.
+     * @param config - Additional configuration (optional).
+     */
+    protected _requestedChannels (config?: ConfigChannelFilter) {
+        if (config?.include?.length) {
+            return config.include.map(c => this._channels[c])
+        }
+        if (config?.exclude?.length) {
+            return this._channels.filter((_chan, i) => config.exclude!.indexOf(i) === -1)
+        }
+        return this._channels
+    }
+
+    /**
      * Get montage signals for the given part.
      * @param start - Part start (in seconds, included).
      * @param end - Part end (in seconds, excluded).
@@ -422,14 +535,18 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         let derived: SignalCachePart | null = null
         const mutex = this._mutex instanceof BiosignalMutex ? this._mutex : null
         if (mutex) {
-            // Optimistic, lock-free read (seqlock): read the epoch, derive from the live views,
-            // re-read the epoch. The reader mutates window metadata and samples only between
-            // paired epoch bumps, so an unchanged even epoch proves the derivation consumed a
-            // stable window; on a mismatch the result is discarded — never drawn — and the next
-            // view change or covering cache update retries. Deliberately NO lock is taken: the
-            // RW lock is reader-preference, and holding the input read lock across a derivation
-            // starves the reader's write lock during block loads (surfacing as `Maximum retries
-            // of locking operation reached` aborts mid-slide when reads arrive back to back).
+            // Optimistic, lock-free read (seqlock): read the epoch, copy the samples the part needs
+            // out of the live views, re-read the epoch. The reader mutates window metadata and
+            // samples only between paired epoch bumps, so an unchanged even epoch proves the copy
+            // came from a stable window; on a mismatch the copy is discarded — never derived or
+            // drawn — and the next view change or covering cache update retries. Only the copy is
+            // bracketed, not the derivation: the reader writes the cache every few tens of
+            // milliseconds while it fills, and a derivation over many channels takes longer than
+            // that, so one bracketing the derivation would lose to a write every time and nothing
+            // would draw until the fill ended. Deliberately NO lock is taken: the RW lock is
+            // reader-preference, and holding the input read lock across a read starves the
+            // reader's write lock during block loads (surfacing as `Maximum retries of locking
+            // operation reached` aborts mid-slide when reads arrive back to back).
             const epochAtEntry = mutex.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT)
             const inputRangeStart = mutex.inputRangeStartSync()
             const inputRangeEnd = mutex.inputRangeEndSync()
@@ -440,11 +557,9 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             ) {
                 derived = this._emptyPartFor(start, end)
             } else {
-                const part = this._derivePartFromInput(
-                    start, end, inputRangeStart, inputRangeEnd, signals, config
-                )
+                const input = this._copyInput(start, end, inputRangeStart, inputRangeEnd, signals, config)
                 derived = mutex.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) === epochAtEntry
-                          ? part
+                          ? this._derivePartFromInput(start, end, inputRangeStart, inputRangeEnd, input, config)
                           : this._emptyPartFor(start, end)
             }
         } else {
@@ -456,8 +571,13 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                 Log.error("Cannot return signal part, requested raw signals have not been loaded yet.", SCOPE)
                 return false
             }
-            const SIGNALS = await this._cache.inputSignals
-            derived = this._derivePartFromInput(start, end, inputRangeStart, inputRangeEnd, SIGNALS, config)
+            const signals = await this._cache.inputSignals
+            const input = {
+                lengths: signals.map(sig => sig.length),
+                offsets: signals.map(() => 0),
+                signals,
+            }
+            derived = this._derivePartFromInput(start, end, inputRangeStart, inputRangeEnd, input, config)
         }
         if (cachePart) {
             // Finally, assign the signals to out montage mutex.
@@ -475,6 +595,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
 
     async destroy () {
         this._channels.length = 0
+        this._inputScratch = []
         this._interruptions.clear()
         this._mutex = null
         this._setup = null

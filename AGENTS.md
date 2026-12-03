@@ -699,16 +699,19 @@ A read never sees a half-invalidated window (every metadata mutation is one lock
 
 Window metadata in `BiosignalMutex` carries a monotonic epoch. Every window-metadata mutation runs inside `_withWindowEpochBracket` ([BiosignalMutex](src/assets/biosignal/service/BiosignalMutex.ts)): odd before the first write, the next even after the last, inside one write-lock hold. Comparison is equality-only, so Int32 wraparound is harmless.
 
-The montage and trend workers read the reader's window from another thread. Routing their data through the reader would defeat the SAB, and none of the confirmed failures is a data race — so they keep their **direct SAB signal views** and validate each coupled read against the epoch. The implemented pattern (a user-directed revision of the design's option A′) is an **optimistic lock-free seqlock read**, not a lock hold:
+The montage and trend workers read the reader's window from another thread. Routing their data through the reader would defeat the SAB, and none of the confirmed failures is a data race — so they keep their **direct SAB signal views** and validate each coupled read against the epoch. The implemented pattern is an **optimistic lock-free seqlock read**, not a lock hold:
 
 1. read the epoch (must be even),
 2. read window ranges + signal views via the **sync accessors** (`inputRangeStartSync` / `inputRangeEndSync` / `inputSignalsSync` — documented seqlock-only, valid only across a synchronous read),
-3. run the synchronous derivation (`_derivePartFromInput` for the montage),
-4. re-read the epoch — unchanged → consistent; changed or odd → discard and answer the view-anchored empty part (`_emptyPartFor`).
+3. copy what the derivation will read into per-signal scratch buffers (`_copyInput` for the montage): the filter-padded part of each displayed channel, for its active and reference signals,
+4. re-read the epoch — unchanged → consistent; changed or odd → discard and answer the view-anchored empty part (`_emptyPartFor`),
+5. derive from the copy (`_derivePartFromInput`), outside the bracket.
 
-No lock, no copy, no writer starvation; a collision costs one wasted derivation. The clamp-inversion class (`cacheStart > cacheEnd`) dies structurally — inverted arithmetic can only arise from mixing pre- and post-mutation metadata, which the epoch check discards. Trend follows the same pattern in its processor's SAB branch.
+The montage brackets the copy and not the derivation because the reader writes the cache every few tens of milliseconds while it fills a whole recording, and a derivation over hundreds of channels with filter padding takes longer than that gap: inside the bracket, nearly every read on a dense recording would collide with a write and nothing would draw until the fill ended. The copy takes a few milliseconds, so it fits between writes. The scratch buffers grow to the widest part read and are reused by every later read, so the copy leaves no garbage. Copy and derivation run without yielding, which is what lets every read on the processor share them.
 
-Why lock-free and not the single-hold read the design first specified: holding the input read lock across a whole derivation starved `insertSignals`' write-lock acquisition (the RW lock is reader-preference) → `Maximum retries of locking operation reached` mid-slide, seen live. The seqlock read has no such coupling.
+No lock, no writer starvation; a collision costs one wasted copy. The clamp-inversion class (`cacheStart > cacheEnd`) dies structurally — inverted arithmetic can only arise from mixing pre- and post-mutation metadata, which the epoch check discards. Trend validates its reads in its processor's SAB branch the same way, with the computation inside the bracket.
+
+Lock-free because a read lock held across a read starves `insertSignals`' write-lock acquisition, the RW lock being reader-preference, and surfaces as `Maximum retries of locking operation reached` mid-slide. The seqlock read takes no lock, so it has no such coupling.
 
 ### Eviction and reactivation coherence
 

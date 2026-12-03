@@ -1,11 +1,12 @@
 /**
  * Contract tests for the montage's optimistic epoch-validated input read.
  *
- * The montage derives from live window views without taking any lock (a read-lock hold across
- * the derivation would starve the reader's write lock during block loads) and validates the
- * result against the window epoch: an odd epoch at entry, or a changed one after the
- * derivation, means the window mutated and the montage answers with a view-anchored empty
- * part instead of derived-from-torn-state data.
+ * The montage copies the samples a part needs out of the live window views without taking any
+ * lock (a read-lock hold would starve the reader's write lock during block loads) and validates
+ * the copy against the window epoch: an odd epoch at entry, or a changed one after the copy,
+ * means the window mutated and the montage answers with a view-anchored empty part instead of
+ * derived-from-torn-state data. The derivation runs on the copy, so a write landing while it
+ * runs leaves the part standing.
  *
  * @package    epicurrents/core
  * @copyright  2026 Sampsa Lohi
@@ -137,5 +138,123 @@ describe('A part written ahead of the window start', () => {
         expect(cached.signals[0].data[8*SR]).toBe(8*SR)
         // Nothing has been written before the part, so the samples there read as zero.
         expect(cached.signals[0].data[8*SR - 1]).toBe(0)
+    })
+})
+
+type Hooks = {
+    _bumpWindowEpoch: () => void
+    _copyInput: (...args: unknown[]) => unknown
+    _derivePartFromInput: (...args: unknown[]) => unknown
+    _inputScratch: Float32Array[]
+}
+
+/** Stand in for a completed reader write: a closed epoch bracket, as `insertSignals` leaves behind. */
+const completedWrite = (writer: BiosignalMutex) => {
+    const hooks = writer as unknown as Hooks
+    hooks._bumpWindowEpoch()
+    hooks._bumpWindowEpoch()
+}
+
+// The reader writes the cache every few tens of milliseconds while it fills it, and a derivation over many channels
+// takes longer than that. A read voided by any write landing during its derivation never survives the fill.
+describe('A write landing during a read', () => {
+    test('leaves the part standing when it lands during the derivation', async () => {
+        const { writer, processor } = await buildPair()
+        const hooks = processor as unknown as Hooks
+        const derive = hooks._derivePartFromInput.bind(processor)
+        hooks._derivePartFromInput = (...args: unknown[]) => {
+            completedWrite(writer)
+            return derive(...args)
+        }
+        const part = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(5*SR)
+        expect(part.signals[0].data[0]).toBe(5*SR)
+    })
+    test('discards the read when it lands during the copy', async () => {
+        const { writer, processor } = await buildPair()
+        const hooks = processor as unknown as Hooks
+        const copy = hooks._copyInput.bind(processor)
+        hooks._copyInput = (...args: unknown[]) => {
+            const input = copy(...args)
+            completedWrite(writer)
+            return input
+        }
+        const part = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        expect(part.start).toBe(5)
+        expect(part.signals[0].data.length).toBe(0)
+    })
+})
+
+describe('The input copy', () => {
+    test('reuses one buffer per input signal, and the parts it serves do not share it', async () => {
+        const { processor } = await buildPair()
+        const hooks = processor as unknown as Hooks
+        const first = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        const scratch = hooks._inputScratch[0]
+        expect(scratch).toBeInstanceOf(Float32Array)
+        const second = await processor.calculateSignalsForPart(2, 6, false) as SignalCachePart
+        expect(hooks._inputScratch[0]).toBe(scratch)
+        expect(first.signals[0].data[0]).toBe(5*SR)
+        expect(second.signals[0].data[0]).toBe(2*SR)
+    })
+    test('grows its buffer for a wider part', async () => {
+        const { processor } = await buildPair()
+        const hooks = processor as unknown as Hooks
+        await processor.calculateSignalsForPart(5, 6, false)
+        const narrow = hooks._inputScratch[0].length
+        await processor.calculateSignalsForPart(5, 15, false)
+        expect(hooks._inputScratch[0].length).toBeGreaterThan(narrow)
+    })
+    test('derives a filtered, referenced channel exactly as the whole window would', async () => {
+        const settings = {
+            filterChannelTypes: { eeg: ['highpass', 'lowpass', 'notch'] },
+            filterPaddingSeconds: 3,
+            showHiddenChannels: false,
+            showMissingChannels: false,
+        } as unknown as ConstructorParameters<typeof MontageProcessor>[0]
+        const sab = new SharedArrayBuffer(4096*4)
+        const writer = new BiosignalMutex()
+        const empty = { data: new Float32Array(), samplingRate: SR }
+        await writer.initSignalBuffers({ start: 0, end: 0, signals: [empty, empty] }, DATA_LENGTH, sab, 1)
+        const active = new Float32Array(DATA_LENGTH*SR).map((_v, i) => Math.sin(i/3) + i/50)
+        const reference = new Float32Array(DATA_LENGTH*SR).map((_v, i) => Math.cos(i/7))
+        await writer.insertSignals({
+            start: 0,
+            end: DATA_LENGTH,
+            signals: [{ data: active, samplingRate: SR }, { data: reference, samplingRate: SR }],
+        })
+        const processor = new MontageProcessor(settings, () => {})
+        const raw = processor as unknown as Record<string, unknown>
+        raw._mutex = new BiosignalMutex({ coupledProps: writer.propertiesForCoupling, inputOnly: true })
+        raw._totalRecordingLength = DATA_LENGTH
+        raw._totalDataLength = DATA_LENGTH
+        raw._recordingTimeToCacheTime = (time: number) => time
+        raw._cacheTimeToRecordingTime = (time: number) => time
+        processor.channels = [{
+            modality: 'eeg',
+            visible: true,
+            active: 0,
+            reference: [1],
+            averaged: false,
+            samplingRate: SR,
+            label: 'ch1-ch2',
+            name: 'ch1-ch2',
+            highpassFilter: null,
+            lowpassFilter: null,
+            notchFilter: null,
+        } as unknown as typeof processor.channels[0]]
+        processor.setHighpassFilter(1)
+        const part = await processor.calculateSignalsForPart(12, 17, false) as SignalCachePart
+        const whole = (processor as unknown as Hooks)._derivePartFromInput(12, 17, 0, DATA_LENGTH, {
+            lengths: [active.length, reference.length],
+            offsets: [0, 0],
+            signals: [active, reference],
+        }) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(5*SR)
+        // The high-pass took effect, so the padding the copy kept is what the filter ran over.
+        expect(part.signals[0].data[0]).not.toBeCloseTo(active[12*SR] - reference[12*SR], 3)
+        expect(Array.from(part.signals[0].data)).toEqual(Array.from(whole.signals[0].data))
+        // Only the padded part was copied, not the window.
+        expect((processor as unknown as Hooks)._inputScratch[0].length).toBeLessThan(DATA_LENGTH*SR)
     })
 })
