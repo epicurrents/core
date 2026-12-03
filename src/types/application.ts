@@ -497,7 +497,10 @@ export interface BaseAsset {
  * What a resource listed without its study holds until it is loaded, as given to `setListing`.
  */
 export type ResourceListing = {
-    /** Options to load the resource with; any given to `load` take precedence. */
+    /**
+     * Options to load the resource with; any given to `load` take precedence. Read after `readStudy` has settled, so
+     * a listing may replace them while it reads.
+     */
     options?: ConfigStudyLoader
     /** Properties to show until the resource is loaded, as returned by `getMainProperties`. */
     properties?: [string, MainProperty][]

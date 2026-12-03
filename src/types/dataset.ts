@@ -140,6 +140,14 @@ export type StudyListing = {
     options?: ConfigStudyLoader
     /** Properties to show in listings before the study is loaded, as returned by `getMainProperties`. */
     properties?: [string, MainProperty][]
+    /**
+     * Called with the listed resource when its load reads the study, before the read, for options a host can only
+     * learn then, such as what a server holds for the version being opened. What it resolves is merged over `options`
+     * for that read and for the setup after it; a `dataset` or a `modality` in it is not read. The read waits for it,
+     * while `onLoad` runs beside both. Called once per read, as `onLoad` is.
+     * Errors are logged and the study is read with `options` alone.
+     */
+    resolveOptions?: (resource: DataResource) => ConfigStudyLoader | null | Promise<ConfigStudyLoader | null>
 }
 /** Context for a resource in the dataset. */
 export type DatasetResourceContext = {

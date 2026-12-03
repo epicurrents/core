@@ -213,7 +213,6 @@ export default abstract class GenericResource extends GenericAsset implements Da
      */
     protected async _runLoad (options?: ConfigStudyLoader): Promise<boolean> {
         const generation = this._loadGeneration
-        const loadOptions = { ...this._listing?.options, ...options }
         try {
             this._errorReasonAnnounced = this._errorReason
             // A retry has announced `loading` already.
@@ -239,7 +238,8 @@ export default abstract class GenericResource extends GenericAsset implements Da
             if (this._isLoadSuperseded(generation)) {
                 return false
             }
-            const loaded = await this._load(loadOptions)
+            // Read here and not before the study: a listing may replace its options while it reads.
+            const loaded = await this._load({ ...this._listing?.options, ...options })
             if (this._isLoadSuperseded(generation)) {
                 return false
             }

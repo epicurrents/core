@@ -170,6 +170,7 @@ import type {
     InterfaceModuleConstructor,
     ReaderMode,
     MediaDataset,
+    ResourceListing,
     ResourceModule,
     SettingsValue,
     SignalExportTarget,
@@ -439,6 +440,28 @@ export class Epicurrents implements EpicurrentsApp {
     }
 
     /**
+     * The options to read a listed study with: `options`, under what the listing's `resolveOptions` answers for this
+     * read. Never rejects: a resolver's failure is logged and leaves `options` as they are.
+     */
+    async #resolveListingOptions (
+        listing: StudyListing,
+        resource: DataResource,
+        options: ConfigStudyLoader
+    ): Promise<ConfigStudyLoader> {
+        if (!listing.resolveOptions) {
+            return options
+        }
+        try {
+            // As with the listing's own options, the dataset and the modality are not an importer's to read.
+            const { dataset: _target, modality: _modality, ...resolved } = await listing.resolveOptions(resource) ?? {}
+            return { ...options, ...resolved }
+        } catch (e) {
+            Log.error(`Resolving the load options of study ${listing.name} failed.`, SCOPE, e as Error)
+            return options
+        }
+    }
+
+    /**
      * Run the `onLoad` hook of a listing, for its resource's load. Never rejects: the hook's failure is logged and
      * leaves the load to go on.
      */
@@ -660,20 +683,23 @@ export class Epicurrents implements EpicurrentsApp {
         // modality stays out of the read too: an importer refuses a modality it does not declare, and most declare
         // none, since their loader claims what they read. The read's modality is checked against the listing instead.
         const { dataset: _target, modality: _modality, ...studyOptions } = listing.options ?? {}
-        const loadOptions = { ...studyOptions, name: studyOptions.name ?? listing.name }
-        resource.setListing({
-            options: loadOptions,
+        const listedOptions = { ...studyOptions, name: studyOptions.name ?? listing.name }
+        const resourceListing: ResourceListing = {
+            options: listedOptions,
             properties: listing.properties,
             // The host's hook runs beside the read rather than queued with it, so a slow hook holds up no other read
-            // through the same importer.
+            // through the same importer. The options are resolved outside that queue for the same reason.
             readStudy: async () => {
-                const [study] = await Promise.all([
-                    this.#readListedStudy(listing, modality, loadOptions),
-                    this.#runListingHook(listing, resource),
-                ])
+                const read = this.#resolveListingOptions(listing, resource, listedOptions).then(loadOptions => {
+                    // The resource's setup reads its options from the listing once the study is read.
+                    resourceListing.options = loadOptions
+                    return this.#readListedStudy(listing, modality, loadOptions)
+                })
+                const [study] = await Promise.all([read, this.#runListingHook(listing, resource)])
                 return study
             },
-        })
+        }
+        resource.setListing(resourceListing)
         if (options.parent) {
             options.parent.childResources = [...options.parent.childResources, resource]
             // A child passes neither runtime event the annotation watch hangs on.

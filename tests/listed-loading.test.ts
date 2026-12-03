@@ -361,6 +361,44 @@ describe('listed studies', () => {
         expect(onLoad).toHaveBeenCalledTimes(1)
     })
 
+    it('resolves load options before the read and gives them to the importer and the setup', async () => {
+        const order = [] as string[]
+        loader.loadFromUrl.mockImplementationOnce(async (url: string, options: ConfigStudyLoader = {}) => {
+            order.push('read')
+            return { files: [], meta: options, modality: 'test', name: url } as unknown as StudyContext
+        })
+        const listed = list('a', {
+            options: { channelVariants: { MISC_9: 'Cz' }, isValidated: true },
+            resolveOptions: async resource => {
+                expect(resource).toBe(listed)
+                await new Promise(resolve => setTimeout(resolve, 5))
+                order.push('resolved')
+                return { channelVariants: { MISC_1: 'Fp1' }, modality: 'other' }
+            },
+        })
+        expect(await listed.load()).toBe(true)
+        expect(order).toEqual(['resolved', 'read'])
+        const expected = { channelVariants: { MISC_1: 'Fp1' }, isValidated: true, name: 'listed a' }
+        // The modality is not an importer's to read, from the listing or from the resolver.
+        expect(loader.loadFromUrl.mock.calls[0][1]).toEqual(expected)
+        expect(listed.loadCalls[0].options).toEqual(expected)
+    })
+
+    it('reads with the listed options when the resolver fails or answers nothing, once per read', async () => {
+        const failing = vi.fn(async () => {
+            throw new Error('resolver failed')
+        })
+        const listed = list('a', { options: { isValidated: true }, resolveOptions: failing })
+        expect(await listed.load()).toBe(true)
+        expect(loader.loadFromUrl.mock.calls[0][1]).toEqual({ isValidated: true, name: 'listed a' })
+        await listed.unload()
+        expect(await listed.load()).toBe(true)
+        expect(failing).toHaveBeenCalledTimes(1)
+        const empty = list('b', { resolveOptions: () => null })
+        expect(await empty.load()).toBe(true)
+        expect(loader.loadFromUrl.mock.calls[1][1]).toEqual({ name: 'listed b' })
+    })
+
     it('lists a study under a parent, not in the dataset, and loads it in place', async () => {
         const parent = list('parent')
         const listed = app.listStudy(
