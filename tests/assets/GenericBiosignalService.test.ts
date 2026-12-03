@@ -376,6 +376,69 @@ describe('GenericBiosignalService', () => {
         })
     })
 
+    describe('getSignals', () => {
+        /** A service whose reads are answered by hand, in the order they were commissioned. */
+        const serviceWithHeldReads = () => {
+            const service = new TestBiosignalService(mockRecording)
+            const held = [] as { range: number[], answer: () => void }[]
+            ;(service as any)._isStudyReady = async () => true
+            ;(service as any)._commissionWorker = (action: string, props?: Map<string, unknown>) => {
+                if (action !== 'get-signals') {
+                    return { promise: Promise.resolve() }
+                }
+                const range = props?.get('range') as number[]
+                let answer = () => {}
+                const promise = new Promise((resolve) => {
+                    answer = () => resolve({ start: range[0], end: range[1], signals: [] })
+                })
+                held.push({ range, answer })
+                return { promise }
+            }
+            return { service, held }
+        }
+        /** Answer the reads as they are commissioned, until none is left. */
+        const answerAll = async (held: { answer: () => void }[]) => {
+            for (let i = 0; i < held.length; i++) {
+                held[i].answer()
+                await new Promise(resolve => setTimeout(resolve, 0))
+            }
+        }
+
+        it('should answer only the newest of the reads waiting behind the one in flight', async () => {
+            const { service, held } = serviceWithHeldReads()
+            const reads = [[0, 1], [2, 3], [4, 5], [6, 7]].map(range => service.getSignals(range))
+            await new Promise(resolve => setTimeout(resolve, 0))
+            await answerAll(held)
+            const results = await Promise.all(reads)
+            expect(results.map(r => r?.start ?? null)).toEqual([0, null, null, 6])
+            expect(held.map(h => h.range)).toEqual([[0, 1], [6, 7]])
+        })
+
+        it('should answer every read made with displaceable false, in arrival order', async () => {
+            const { service, held } = serviceWithHeldReads()
+            const reads = [[0, 1], [2, 3], [4, 5], [6, 7]].map(
+                range => service.getSignals(range, { displaceable: false })
+            )
+            await new Promise(resolve => setTimeout(resolve, 0))
+            await answerAll(held)
+            const results = await Promise.all(reads)
+            expect(results.map(r => r?.start ?? null)).toEqual([0, 2, 4, 6])
+            expect(held.map(h => h.range)).toEqual([[0, 1], [2, 3], [4, 5], [6, 7]])
+        })
+
+        it('should answer the reads still waiting when destroyed', async () => {
+            const { service, held } = serviceWithHeldReads()
+            const inFlight = service.getSignals([0, 1])
+            const waiting = [service.getSignals([2, 3]), service.getSignals([4, 5], { displaceable: false })]
+            await new Promise(resolve => setTimeout(resolve, 0))
+            await service.destroy()
+            expect(await Promise.all(waiting)).toEqual([null, null])
+            held[0].answer()
+            await inFlight
+            expect(held).toHaveLength(1)
+        })
+    })
+
     describe('destroy', () => {
         it('should clean up service', async () => {
             const service = new TestBiosignalService(mockRecording)

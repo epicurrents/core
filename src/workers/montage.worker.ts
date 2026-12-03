@@ -62,7 +62,8 @@ export class MontageWorker extends BaseWorker {
      * Request number of the most recent `get-signals` commission. Older commissions still in the
      * chain check this against their own `rn` and skip the heavy work if a newer request has
      * arrived — under rapid scrolling only the latest viewport is interesting, and processing
-     * stale commissions just queues up more lock activity without any visible benefit.
+     * stale commissions just queues up more lock activity without any visible benefit. A commission
+     * whose config carries `displaceable: false` is answered regardless, as its caller needs every answer.
      */
     protected _lastSignalsRn = -1
     /** Montage processer. */
@@ -114,7 +115,8 @@ export class MontageWorker extends BaseWorker {
         // when a newer request has arrived (only the latest viewport matters during rapid
         // scrolling).
         const myTurn = this._signalsChain.then(async () => {
-            if (this._lastSignalsRn !== myRn) {
+            const pinned = (msgData as { config?: { displaceable?: boolean } }).config?.displaceable === false
+            if (this._lastSignalsRn !== myRn && !pinned) {
                 this._failure(msgData, 'Superseded by newer get-signals request.')
                 return
             }

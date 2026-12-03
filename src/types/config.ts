@@ -481,6 +481,13 @@ export type ConfigBiosignalSetup = {
     name: string
 }
 export type ConfigChannelFilter  = {
+    /**
+     * Whether a newer read may displace this one while it waits for the read in flight (default true). View reads
+     * leave it on, since only the newest view is worth deriving; a read whose caller needs every answer, an analysis
+     * over several ranges say, sets it to false and is queued in arrival order instead. It holds for montage and raw
+     * signal reads alike.
+     */
+    displaceable?: boolean
     exclude?: number[]
     include?: number[]
     /**

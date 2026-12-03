@@ -253,10 +253,92 @@ describe('MontageService started on demand', () => {
         const waiting = service.getSignals([4, 5])
         await service.releaseWorker()
         expect(await inFlight).toEqual({ signals: [], range: [0, 1] })
-        expect(await waiting).toEqual({ success: false })
+        expect(await waiting).toEqual({ success: false, displaced: true })
         expect(FakeWorker.instances).toHaveLength(1)
         expect(FakeWorker.instances[0].terminated).toBe(true)
         expect(actions(FakeWorker.instances[0]).filter(a => a === 'get-signals')).toHaveLength(2)
+    })
+
+    it('lets a newer read displace the displaceable one waiting', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1])
+        const inFlight = service.getSignals([2, 3])
+        const displaced = service.getSignals([4, 5])
+        const newest = service.getSignals([6, 7])
+        expect(await displaced).toEqual({ success: false, displaced: true })
+        await Promise.all([inFlight, newest])
+        const ranges = FakeWorker.instances[0].posted.filter(m => m.action === 'get-signals').map(m => m.range)
+        expect(ranges).toEqual([[0, 1], [2, 3], [6, 7]])
+    })
+
+    it('answers every read made with displaceable false, in arrival order', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1])
+        const config = { displaceable: false }
+        const reads = [[2, 3], [4, 5], [6, 7], [8, 9]].map(range => service.getSignals(range, { ...config }))
+        const results = await Promise.all(reads)
+        expect(results.every(r => (r as { success?: boolean }).success !== false)).toBe(true)
+        const ranges = FakeWorker.instances[0].posted.filter(m => m.action === 'get-signals').map(m => m.range)
+        expect(ranges).toEqual([[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]])
+    })
+
+    it('neither displaces nor is displaced by a view read', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1])
+        const inFlight = service.getSignals([2, 3])
+        const view = service.getSignals([4, 5])
+        const pinned = service.getSignals([6, 7], { displaceable: false })
+        const newerView = service.getSignals([8, 9])
+        expect(await view).toEqual({ success: false, displaced: true })
+        const results = await Promise.all([inFlight, pinned, newerView])
+        expect(results.every(r => (r as { success?: boolean }).success !== false)).toBe(true)
+        // The pinned read goes before the waiting view read.
+        const ranges = FakeWorker.instances[0].posted.filter(m => m.action === 'get-signals').map(m => m.range)
+        expect(ranges).toEqual([[0, 1], [2, 3], [6, 7], [8, 9]])
+    })
+
+    it('drops reads made with displaceable false when the worker is released', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1])
+        const inFlight = service.getSignals([2, 3])
+        const pinned = service.getSignals([4, 5], { displaceable: false })
+        await service.releaseWorker()
+        expect(await inFlight).toEqual({ signals: [], range: [0, 1] })
+        expect(await pinned).toEqual({ success: false, displaced: true })
+        expect(actions(FakeWorker.instances[0]).filter(a => a === 'get-signals')).toHaveLength(2)
+    })
+
+    it('gives a waiting view read the turn after a read made with displaceable false', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1])
+        const inFlight = service.getSignals([2, 3])
+        const pinned = [[4, 5], [6, 7], [8, 9]].map(range => service.getSignals(range, { displaceable: false }))
+        const view = service.getSignals([10, 11])
+        const results = await Promise.all([inFlight, view, ...pinned])
+        expect(results.every(r => (r as { success?: boolean }).success !== false)).toBe(true)
+        const ranges = FakeWorker.instances[0].posted.filter(m => m.action === 'get-signals').map(m => m.range)
+        expect(ranges).toEqual([[0, 1], [2, 3], [4, 5], [10, 11], [6, 7], [8, 9]])
+    })
+
+    it('answers reads made with displaceable false when destroyed with them waiting', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1])
+        const inFlight = service.getSignals([2, 3])
+        const pinned = [[4, 5], [6, 7]].map(range => service.getSignals(range, { displaceable: false }))
+        const destroyed = service.destroy()
+        expect(await Promise.all(pinned)).toEqual([
+            { success: false, displaced: true },
+            { success: false, displaced: true },
+        ])
+        await Promise.all([inFlight, destroyed])
+        expect(actions(FakeWorker.instances[0]).filter(a => a === 'get-signals')).toHaveLength(2)
+    })
+
+    it('posts the config of a read made with displaceable false to the worker', async () => {
+        const service = await setUp()
+        await service.getSignals([0, 1], { displaceable: false })
+        const read = FakeWorker.instances[0].posted.find(m => m.action === 'get-signals')
+        expect(read?.config).toEqual({ displaceable: false })
     })
 
     it('is destroyed while its worker is being released', async () => {

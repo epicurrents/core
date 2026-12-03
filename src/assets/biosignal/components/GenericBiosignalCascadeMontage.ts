@@ -31,6 +31,7 @@ import type {
 } from '#types/biosignal'
 import type {
     ConfigBiosignalMontage,
+    ConfigChannelFilter,
 } from '#types/config'
 import type {
     MemoryManager,
@@ -126,7 +127,7 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
     // setup-cache / set-interruptions commissions are skipped in
     // `GenericBiosignalResource.addCascadeMontage`. No special cache-reach negotiation is done:
     // rows past the cached boundary render whatever the raw-signal cache returns (gaps or zeros).
-    async getAllSignals (range: number[]): Promise<SignalCacheResponse> {
+    async getAllSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalCacheResponse> {
         if (!this.channels.length) {
             return null
         }
@@ -138,9 +139,10 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
         if (typeof sourceIdx !== 'number') {
             return null
         }
+        // The source channel is the cascade's own choice; whether the read may be displaced is the caller's.
         const response = await this._recording.getAllRawSignals(
             expandedRange,
-            { include: [sourceIdx] },
+            { displaceable: config?.displaceable, include: [sourceIdx] },
         )
         if (!response?.signals?.length) {
             return null
@@ -182,7 +184,7 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
     async getChannelSignal (
         _channel: number | string,
         range: number[],
-        _config?: unknown,
+        config?: ConfigChannelFilter,
     ): Promise<SignalCacheResponse> {
         if (!this.channels.length) {
             return null
@@ -193,7 +195,7 @@ export default abstract class GenericBiosignalCascadeMontage extends GenericBios
         }
         const response = await this._recording.getAllRawSignals(
             range,
-            { include: [sourceIdx] },
+            { displaceable: config?.displaceable, include: [sourceIdx] },
         )
         if (!response?.signals?.length) {
             return null

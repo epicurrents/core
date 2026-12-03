@@ -33,6 +33,7 @@ import type {
 import { Log } from 'scoped-event-log'
 import GenericService from '#assets/service/GenericService'
 import { MutexExportProperties } from 'asymmetric-io-mutex'
+import SignalReadQueue from './SignalReadQueue'
 import { mapSignalsToSamplingRates } from '#util/signal'
 import { toPlainData } from '#util/worker'
 
@@ -76,17 +77,12 @@ export default class MontageService extends GenericService implements BiosignalM
     private _inFlight = new Set<Promise<void>>()
     private _montage: BiosignalMontage
     private _mutex = null as null | BiosignalMutex
-    /**
-     * Newest read waiting for the in-flight one to finish, or `null` when nothing waits. Holds one
-     * entry at most: a newer read displaces the waiting one. See {@link getSignals}.
-     */
-    private _queuedRead: {
-        config?: ConfigChannelFilter & { overwriteRequest?: boolean }
-        range: number[]
-        resolve: (response: GetSignalsResponse) => void
-    } | null = null
     /** True while a {@link getSignals} commission is in flight. */
     private _readInFlight = false
+    /** Reads waiting for the one in flight to finish. See {@link getSignals}. */
+    private _reads = new SignalReadQueue<ConfigChannelFilter & { overwriteRequest?: boolean }, GetSignalsResponse>(
+        () => ({ success: false, displaced: true })
+    )
     /** The worker start in progress, shared by every request that arrives during it. */
     private _starting: Promise<boolean> | null = null
     /** Set by a request that arrives while a stop waits for the requests in flight, which keeps the worker. */
@@ -130,7 +126,7 @@ export default class MontageService extends GenericService implements BiosignalM
     }
 
     get hasQueuedRead () {
-        return this._queuedRead !== null
+        return this._reads.hasDisplaceableRead
     }
     get mutex () {
         return this._mutex
@@ -279,11 +275,12 @@ export default class MontageService extends GenericService implements BiosignalM
         this._readInFlight = true
         try {
             await this._start()
+            // A read that waited is read back out of the queue, which a host may reach through a reactive proxy.
             const signals = this._commissionWorker(
                 'get-signals',
                 new Map<string, unknown>([
-                    ['range', range],
-                    ['config', config],
+                    ['range', this._plain(range)],
+                    ['config', this._plain(config)],
                     ['montage', this.name],
                 ]),
                 undefined,
@@ -295,10 +292,9 @@ export default class MontageService extends GenericService implements BiosignalM
             return { success: false }
         } finally {
             this._readInFlight = false
-            const queued = this._queuedRead
-            if (queued) {
-                this._queuedRead = null
-                this._dispatchRead(queued.range, queued.config).then(queued.resolve)
+            const next = this._reads.take()
+            if (next) {
+                this._dispatchRead(next.range, next.config).then(next.resolve)
             }
         }
     }
@@ -408,8 +404,7 @@ export default class MontageService extends GenericService implements BiosignalM
         this._stopCancelled = false
         // A read waiting behind the one in flight would be dispatched as that one finishes and keep the worker, for
         // a montage nothing reads from any more.
-        this._queuedRead?.resolve({ success: false })
-        this._queuedRead = null
+        this._reads.drop()
         this._stopping = (async () => {
             await this._starting
             if (this._inFlight.size) {
@@ -455,8 +450,7 @@ export default class MontageService extends GenericService implements BiosignalM
     async destroy () {
         // A destroyed service starts no worker again, whatever reaches it afterwards.
         this._createWorker = null
-        this._queuedRead?.resolve({ success: false })
-        this._queuedRead = null
+        this._reads.drop()
         // A stop in progress has a shutdown commission out, which a second one from the teardown would reject, and
         // it restores the memory manager as it ends.
         await this._stopping?.catch(() => undefined)
@@ -470,11 +464,7 @@ export default class MontageService extends GenericService implements BiosignalM
         // bookkeeping for earlier commissions, but the messages are already posted, so the worker
         // derives every one of them and the discarded promises never settle.
         if (this._readInFlight) {
-            // Displace whatever was waiting; only the newest target is worth deriving.
-            this._queuedRead?.resolve({ success: false })
-            return new Promise<GetSignalsResponse>((resolve) => {
-                this._queuedRead = { config, range, resolve }
-            })
+            return this._reads.add(range, config)
         }
         return this._dispatchRead(range, config)
     }

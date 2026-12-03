@@ -30,6 +30,7 @@ import type { StudyContext } from '#types/study'
 import { INDEX_NOT_ASSIGNED } from '#util/constants'
 import { ConfigChannelFilter, UrlAccessOptions } from '#types/config'
 import GenericService from '#assets/service/GenericService'
+import SignalReadQueue from './SignalReadQueue'
 import Log from 'scoped-event-log'
 
 const SCOPE = "GenericBiosignalService"
@@ -42,17 +43,10 @@ export default abstract class GenericBiosignalService extends GenericService imp
      * it with the terminal result.
      */
     protected _pendingSignalRequests = new Map<number, (result: SignalRequest) => void>()
-    /**
-     * Newest read waiting for the in-flight one to finish, or `null` when nothing waits. Holds one
-     * entry at most: a newer read displaces the waiting one and resolves it as superseded.
-     */
-    protected _queuedRead: {
-        config?: ConfigChannelFilter
-        range: number[]
-        resolve: (response: SignalCacheResponse) => void
-    } | null = null
     /** True while a {@link getSignals} commission is in flight. */
     protected _readInFlight = false
+    /** Reads waiting for the one in flight to finish. See {@link getSignals}. */
+    protected _reads = new SignalReadQueue<ConfigChannelFilter, SignalCacheResponse>(() => null)
     /** Parent recording of this loader. */
     protected _recording: BiosignalResource
     /** Resolved or rejected based on the success of worker setup. */
@@ -68,7 +62,7 @@ export default abstract class GenericBiosignalService extends GenericService imp
     }
 
     get hasQueuedRead () {
-        return this._queuedRead !== null
+        return this._reads.hasDisplaceableRead
     }
 
     get signalBufferStart () {
@@ -106,10 +100,9 @@ export default abstract class GenericBiosignalService extends GenericService imp
             return null
         } finally {
             this._readInFlight = false
-            const queued = this._queuedRead
-            if (queued) {
-                this._queuedRead = null
-                this._dispatchRead(queued.range, queued.config).then(queued.resolve)
+            const next = this._reads.take()
+            if (next) {
+                this._dispatchRead(next.range, next.config).then(next.resolve)
             }
         }
     }
@@ -142,6 +135,9 @@ export default abstract class GenericBiosignalService extends GenericService imp
     }
 
     async destroy () {
+        // A read still waiting would be dispatched to a service with no worker, and one nobody dispatches never
+        // settles.
+        this._reads.drop()
         // Clear the recording reference.
         this._recording = null as unknown as BiosignalResource
         this._setupWorker = null
@@ -154,11 +150,7 @@ export default abstract class GenericBiosignalService extends GenericService imp
             return null
         }
         if (this._readInFlight) {
-            // Displace whatever was waiting; only the newest target is worth deriving.
-            this._queuedRead?.resolve(null)
-            return new Promise<SignalCacheResponse>((resolve) => {
-                this._queuedRead = { config, range, resolve }
-            })
+            return this._reads.add(range, config)
         }
         return this._dispatchRead(range, config)
     }

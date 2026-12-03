@@ -1099,10 +1099,8 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     async getRawChannelSignal (channel: number | string, range: number[], config?: ConfigChannelFilter):
         Promise<SignalCacheResponse | null>
     {
-        if (!config) {
-            // Initialize config.
-            config = { include: [] as number[] }
-        }
+        // The caller's config is copied, since it may be one object shared between several reads.
+        config = { ...config, include: [] as number[] }
         if (typeof channel === 'string') {
             for (let i=0; i<this._channels.length; i++) {
                 if (this._channels[i]?.name === channel) {

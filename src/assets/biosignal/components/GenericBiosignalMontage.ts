@@ -467,17 +467,18 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         }
         const response = await this._service.getSignals(range, config)
         if (!response?.signals || !response.signals.length) {
-            if (this._service.hasQueuedRead) {
-                // A newer view displaced this read before it ran. Expected during navigation — the
-                // newer request draws in this one's place.
-                Log.debug(`Read of range [${range[0]}, ${range[1]}] was superseded by a newer view.`, SCOPE)
+            if (response?.displaced) {
+                // The read never ran: a newer view took its place, or the worker was released with it waiting. Both
+                // are expected, during navigation and as a recording goes out of view.
+                Log.debug(`Read of range [${range[0]}, ${range[1]}] was displaced before it ran.`, SCOPE)
             } else {
                 Log.error(`Could not get signals for requested range [${range[0]}, ${range[1]}].`, SCOPE)
             }
             return null
         }
         // Check that montages actually match.
-        if (!config && this._channels.length !== response.signals.length) {
+        const narrowed = !!(config?.include?.length || config?.exclude?.length)
+        if (!narrowed && this._channels.length !== response.signals.length) {
             Log.error(`Worker response had an invalid number of montage channels (` +
                 `expected ${this._channels.length}, received ${response.signals.length}` +
             `).`, SCOPE)
@@ -491,11 +492,9 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
 
     async getChannelSignal (channel: number | string, range: number[], config?: ConfigChannelFilter):
     Promise<SignalCacheResponse> {
-        // This is just an alias for getAllSignals with a channel filter.
-        if (!config) {
-            // Initialize config.
-            config = { include: [] as number[] }
-        }
+        // This is just an alias for getAllSignals with a channel filter. The caller's config is copied, since it may be
+        // one object shared between several reads.
+        config = { ...config, include: [] as number[] }
         if (typeof channel === 'string') {
             for (let i=0; i<this._channels.length; i++) {
                 if (this._channels[i]?.name === channel) {

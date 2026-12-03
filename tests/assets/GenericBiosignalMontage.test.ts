@@ -524,6 +524,51 @@ describe('GenericBiosignalMontage', () => {
         })
     })
 
+    describe('getAllSignals', () => {
+        const signal = () => ({ data: new Float32Array(2), samplingRate: 1 })
+        /** A montage of two channels whose service answers every read with the given response. */
+        const montageAnswering = (response: unknown) => {
+            const montage = new TestBiosignalMontage('Test Montage', mockRecording, mockSetup)
+            ;(montage as any)._channels = [{ name: 'a', active: 0 }, { name: 'b', active: 1 }]
+            const getSignals = vi.fn().mockResolvedValue(response)
+            ;(montage as any)._service.getSignals = getSignals
+            return { montage, getSignals }
+        }
+
+        it('should refuse a response of the wrong channel count to a read that names no channels', async () => {
+            const { montage } = montageAnswering({ signals: [signal()] })
+            expect(await montage.getAllSignals([0, 1], { displaceable: false })).toBeNull()
+            expect(Log.error).toHaveBeenCalled()
+        })
+
+        it('should accept a narrowed response to a read that names its channels', async () => {
+            const { montage } = montageAnswering({ signals: [signal()] })
+            const response = await montage.getAllSignals([0, 1], { displaceable: false, include: [1] })
+            expect(response?.signals).toHaveLength(1)
+        })
+
+        it('should not report a read that never ran as an error', async () => {
+            const { montage } = montageAnswering({ success: false, displaced: true })
+            expect(await montage.getAllSignals([0, 1], { displaceable: false })).toBeNull()
+            expect(Log.error).not.toHaveBeenCalled()
+        })
+
+        it('should report a read that ran and failed as an error', async () => {
+            const { montage } = montageAnswering({ success: false })
+            ;(montage as any)._service.hasQueuedRead = true
+            expect(await montage.getAllSignals([0, 1], { displaceable: false })).toBeNull()
+            expect(Log.error).toHaveBeenCalled()
+        })
+
+        it('should leave the config of a channel read as the caller passed it', async () => {
+            const { montage, getSignals } = montageAnswering({ signals: [signal()] })
+            const config = { displaceable: false }
+            await montage.getChannelSignal('b', [0, 1], config)
+            expect(config).toEqual({ displaceable: false })
+            expect(getSignals).toHaveBeenCalledWith([0, 1], { displaceable: false, include: [1] })
+        })
+    })
+
     describe('destroy', () => {
         // Nothing else terminates a montage's worker, so a destroy that skipped the service would leave one thread
         // running for every montage of every recording ever destroyed.

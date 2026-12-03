@@ -553,7 +553,9 @@ export interface BiosignalDataService extends AssetService {
     *
     * Reads are coalesced to one in flight plus one waiting, newest range wins. A read displaced by
     * a newer one resolves empty rather than rejecting; see {@link hasQueuedRead} for telling that
-    * apart from a genuine failure.
+    * apart from a genuine failure. A read made with `displaceable: false` (see `ConfigChannelFilter`) is exempt:
+    * it waits in arrival order, neither displaces nor is displaced, and takes turns with the displaceable read
+    * while both wait.
     * @param range - Range in seconds [start (included), end (excluded)]
     * @param config - Optional configuration (TODO: Config definitions).
     * @return A promise with the loaded signals as SignalCacheResponse.
@@ -1244,10 +1246,7 @@ export type BiosignalMontageReferenceSignal = {
     unit?: string
 } | null
 export interface BiosignalMontageService extends AssetService {
-    /**
-     * True when a newer read has displaced the one a caller is holding, telling a read that
-     * resolved empty because it was superseded from one that failed. See {@link getSignals}.
-     */
+    /** True while a displaceable read waits behind the one in flight. See {@link getSignals}. */
     readonly hasQueuedRead: boolean
     /** Mutex holding the cached signals, if using SharedArrayBuffers. */
     mutex: BiosignalMutex | null
@@ -1262,8 +1261,13 @@ export interface BiosignalMontageService extends AssetService {
      *
      * Reads are coalesced to one in flight plus one waiting, newest range wins: the worker derives
      * one view at a time and cannot be interrupted, so an unbounded queue would derive every view
-     * a burst of navigation passed through. A displaced read resolves unsuccessfully; see
-     * {@link hasQueuedRead} for telling that apart from a genuine failure.
+     * a burst of navigation passed through. A displaced read resolves unsuccessfully with `displaced` set, which
+     * tells it apart from a read that ran and failed; so does a read still waiting when the worker is released.
+     *
+     * A read made with `displaceable: false` (see `ConfigChannelFilter`) is exempt: it waits in arrival order behind
+     * the one in flight, and neither displaces nor is displaced. While both kinds wait they take turns, so neither
+     * holds the other back by more than one read. It is for a caller that needs the answer to every read it makes,
+     * such as an analysis over several ranges.
      * @param range - Range in seconds [start (included), end (excluded)].
      * @param config - Optional configuration (TODO: Config definitions).
      * @return Promise for the loaded signals as SignalResponse.
@@ -2150,6 +2154,11 @@ export type FftAnalysisResult = {
  * A response containing the `signals` for the requested range, if `success` is true.
  */
 export type GetSignalsResponse = {
+    /**
+     * Set when the read never ran: a newer read displaced it, or the worker was released while it waited. Tells such a
+     * read apart from one that ran and failed.
+     */
+    displaced?: boolean
     success: boolean
 } & Partial<SignalCachePart>
 /**
