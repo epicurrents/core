@@ -33,6 +33,7 @@ type MockProcessor = {
     invalidateOutputCache: ReturnType<typeof vi.fn>
     mapChannels: ReturnType<typeof vi.fn>
     releaseCache: ReturnType<typeof vi.fn>
+    releaseScratch: ReturnType<typeof vi.fn>
     releaseSignalArrays: ReturnType<typeof vi.fn>
     settings: unknown
     setBufferRange: ReturnType<typeof vi.fn>
@@ -57,6 +58,7 @@ vi.mock('../../src/assets/biosignal/service/MontageProcessor', () => ({
             invalidateOutputCache: vi.fn().mockResolvedValue(undefined),
             mapChannels: vi.fn(),
             releaseCache: vi.fn().mockResolvedValue(undefined),
+            releaseScratch: vi.fn(),
             releaseSignalArrays: vi.fn().mockResolvedValue(undefined),
             settings: settings,
             setBufferRange: vi.fn().mockReturnValue(true),
@@ -86,6 +88,7 @@ const COMMISSIONS: { action: string, payload?: Record<string, unknown> }[] = [
     { action: 'invalidate-cache' },
     { action: 'map-channels', payload: { config: {} } },
     { action: 'release-cache' },
+    { action: 'release-scratch' },
     { action: 'release-signal-arrays' },
     { action: 'set-filters', payload: { filters: '{}', name: 'test-montage' } },
     { action: 'set-interruptions', payload: { interruptions: [] } },

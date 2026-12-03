@@ -55,6 +55,14 @@ type DerivationInput = {
 }
 
 export default class MontageProcessor extends GenericSignalReader implements SignalDataReader {
+    /**
+     * Most samples, summed over the input signals, that a shared-memory read copies into the scratch buffer the
+     * processor keeps: 128 MB of floats, which holds a 30 second view of 500 channels at 2048 Hz. A read needing more
+     * copies each signal into a buffer of its own that is released with the read, so the kept one never holds more
+     * than this and no single allocation spans the whole read.
+     */
+    static INPUT_SCRATCH_MAX_SAMPLES = 1 << 25
+
     protected _channels = [] as MontageChannel[]
     protected _filters = {
         highpass: 0,
@@ -62,11 +70,13 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         notch: 0,
     } as BiosignalFilters
     /**
-     * One buffer per input signal that a shared-memory read copies its samples into before deriving from them. Each
-     * grows to the widest span read and is reused by every later read, so reads leave no garbage behind. A read copies
-     * and derives without yielding, which is what lets every read share them.
+     * The buffer a shared-memory read copies its input samples into before deriving from them, each input signal
+     * taking a stretch of it. It grows to the largest read so far, up to
+     * {@link MontageProcessor.INPUT_SCRATCH_MAX_SAMPLES}, and is reused by every later read, so reads leave no garbage
+     * behind; {@link releaseScratch} drops it. A read copies and derives without yielding, which is what lets every
+     * read share it.
      */
-    protected _inputScratch = [] as Float32Array[]
+    protected _inputScratch = new Float32Array(0)
     /**
      * Outbound message sender. In a real worker this is the global `postMessage`, which routes
      * straight to the parent thread. When the processor is constructed inside a worker substitute
@@ -126,7 +136,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     }
 
     /**
-     * Copy the input samples a derivation of the part will read into the scratch buffers. Only the samples within the
+     * Copy the input samples a derivation of the part will read into the scratch buffer. Only the samples within the
      * filter-padded part of each displayed channel are copied, for its active and reference signals; nothing else is
      * read. Synchronous, so the window epoch can bracket the copy alone and the derivation then runs on the copy
      * however long it takes.
@@ -186,17 +196,28 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                 spanEnds[i] = Math.max(spanEnds[i], Math.min(readEnd, lengths[i]))
             }
         }
+        let total = 0
+        for (let i=0; i<signals.length; i++) {
+            total += Math.max(spanEnds[i] - spanStarts[i], 0)
+        }
+        const kept = total <= MontageProcessor.INPUT_SCRATCH_MAX_SAMPLES
+        if (kept && this._inputScratch.length < total) {
+            this._inputScratch = new Float32Array(total)
+        }
+        let position = 0
         for (let i=0; i<signals.length; i++) {
             const size = spanEnds[i] - spanStarts[i]
             if (!(size > 0)) {
                 continue
             }
-            if (!this._inputScratch[i] || this._inputScratch[i].length < size) {
-                this._inputScratch[i] = new Float32Array(size)
-            }
-            this._inputScratch[i].set(signals[i].subarray(spanStarts[i], spanEnds[i]))
             offsets[i] = spanStarts[i]
-            copies[i] = this._inputScratch[i].subarray(0, size)
+            if (!kept) {
+                copies[i] = signals[i].slice(spanStarts[i], spanEnds[i])
+                continue
+            }
+            this._inputScratch.set(signals[i].subarray(spanStarts[i], spanEnds[i]), position)
+            copies[i] = this._inputScratch.subarray(position, position + size)
+            position += size
         }
         return { lengths, offsets, signals: copies }
     }
@@ -204,7 +225,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     /**
      * Derive montage signals for the given part from input samples that cannot change under it: copies the caller
      * validated against the window epoch, or a cache no other thread writes. Synchronous, because the copies live in
-     * the shared scratch buffers and another read may refill them as soon as this one yields.
+     * the shared scratch buffer and another read may refill it as soon as this one yields.
      * @param start - Part start in seconds of recording time (included).
      * @param end - Part end in seconds of recording time (excluded).
      * @param inputRangeStart - Input window range start (in data units) the input was read with.
@@ -384,7 +405,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                     }
                     actAvg /= chan.active.length
                 }
-                data.set([(actAvg - refAvg)], j)
+                data[j] = actAvg - refAvg
                 j++
             }
             if (!config?.skipFilters && shouldFilterSignal(chan, this._filters, this._settings)) {
@@ -595,7 +616,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
 
     async destroy () {
         this._channels.length = 0
-        this._inputScratch = []
+        this.releaseScratch()
         this._interruptions.clear()
         this._mutex = null
         this._setup = null
@@ -730,6 +751,19 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         // Reset channels for the new mapping.
         const channelConfig = Object.assign({}, this._settings, config)
         this._channels = mapMontageChannels(this._setup, channelConfig)
+    }
+
+    /**
+     * Drop the buffer that reads copy their input into. The next read allocates one again, so this is for a montage
+     * that will not be read for a while.
+     */
+    releaseScratch () {
+        this._inputScratch = new Float32Array(0)
+    }
+
+    async releaseSignalArrays () {
+        this.releaseScratch()
+        await super.releaseSignalArrays()
     }
 
     /**

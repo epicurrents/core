@@ -145,7 +145,7 @@ type Hooks = {
     _bumpWindowEpoch: () => void
     _copyInput: (...args: unknown[]) => unknown
     _derivePartFromInput: (...args: unknown[]) => unknown
-    _inputScratch: Float32Array[]
+    _inputScratch: Float32Array
 }
 
 /** Stand in for a completed reader write: a closed epoch bracket, as `insertSignals` leaves behind. */
@@ -186,14 +186,14 @@ describe('A write landing during a read', () => {
 })
 
 describe('The input copy', () => {
-    test('reuses one buffer per input signal, and the parts it serves do not share it', async () => {
+    test('reuses one buffer, and the parts it serves do not share it', async () => {
         const { processor } = await buildPair()
         const hooks = processor as unknown as Hooks
         const first = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
-        const scratch = hooks._inputScratch[0]
-        expect(scratch).toBeInstanceOf(Float32Array)
+        const scratch = hooks._inputScratch
+        expect(scratch.length).toBe(5*SR)
         const second = await processor.calculateSignalsForPart(2, 6, false) as SignalCachePart
-        expect(hooks._inputScratch[0]).toBe(scratch)
+        expect(hooks._inputScratch).toBe(scratch)
         expect(first.signals[0].data[0]).toBe(5*SR)
         expect(second.signals[0].data[0]).toBe(2*SR)
     })
@@ -201,9 +201,40 @@ describe('The input copy', () => {
         const { processor } = await buildPair()
         const hooks = processor as unknown as Hooks
         await processor.calculateSignalsForPart(5, 6, false)
-        const narrow = hooks._inputScratch[0].length
+        const narrow = hooks._inputScratch.length
         await processor.calculateSignalsForPart(5, 15, false)
-        expect(hooks._inputScratch[0].length).toBeGreaterThan(narrow)
+        expect(hooks._inputScratch.length).toBeGreaterThan(narrow)
+    })
+    test('keeps no buffer for a read over the cap, and derives it all the same', async () => {
+        const { processor } = await buildPair()
+        const hooks = processor as unknown as Hooks
+        const cap = MontageProcessor.INPUT_SCRATCH_MAX_SAMPLES
+        MontageProcessor.INPUT_SCRATCH_MAX_SAMPLES = 5*SR
+        try {
+            await processor.calculateSignalsForPart(5, 10, false)
+            const kept = hooks._inputScratch
+            expect(kept.length).toBe(5*SR)
+            const wide = await processor.calculateSignalsForPart(5, 15, false) as SignalCachePart
+            expect(hooks._inputScratch).toBe(kept)
+            expect(wide.signals[0].data.length).toBe(10*SR)
+            expect(wide.signals[0].data[0]).toBe(5*SR)
+            expect(wide.signals[0].data[10*SR - 1]).toBe(15*SR - 1)
+        } finally {
+            MontageProcessor.INPUT_SCRATCH_MAX_SAMPLES = cap
+        }
+    })
+    test('drops its buffer on release and when the signal arrays are released, and reads again after', async () => {
+        const { processor } = await buildPair()
+        const hooks = processor as unknown as Hooks
+        await processor.calculateSignalsForPart(5, 10, false)
+        processor.releaseScratch()
+        expect(hooks._inputScratch.length).toBe(0)
+        const part = await processor.calculateSignalsForPart(2, 6, false) as SignalCachePart
+        expect(part.signals[0].data[0]).toBe(2*SR)
+        expect(hooks._inputScratch.length).toBe(4*SR)
+        ;(processor as unknown as { _mutex: unknown })._mutex = null
+        await processor.releaseSignalArrays()
+        expect(hooks._inputScratch.length).toBe(0)
     })
     test('derives a filtered, referenced channel exactly as the whole window would', async () => {
         const settings = {
@@ -255,6 +286,7 @@ describe('The input copy', () => {
         expect(part.signals[0].data[0]).not.toBeCloseTo(active[12*SR] - reference[12*SR], 3)
         expect(Array.from(part.signals[0].data)).toEqual(Array.from(whole.signals[0].data))
         // Only the padded part was copied, not the window.
-        expect((processor as unknown as Hooks)._inputScratch[0].length).toBeLessThan(DATA_LENGTH*SR)
+        // Only the padded part of each of the two signals was copied, not the window.
+        expect((processor as unknown as Hooks)._inputScratch.length).toBe(2*(5 + 2*3)*SR)
     })
 })

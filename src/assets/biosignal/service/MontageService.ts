@@ -591,6 +591,15 @@ export default class MontageService extends GenericService implements BiosignalM
         return channels.promise as Promise<void>
     }
 
+    async releaseScratch () {
+        if (this._deferred) {
+            // A worker that has not started keeps no working memory.
+            return
+        }
+        const commission = this._commissionWorker('release-scratch')
+        await commission.promise
+    }
+
     async releaseWorker () {
         await this._stop()
     }

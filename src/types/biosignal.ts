@@ -933,6 +933,11 @@ export interface BiosignalMontage extends BaseAsset {
      */
     mapChannels (config?: unknown): MontageChannel[]
     /**
+     * Drop the working memory the montage's service keeps between reads, which it allocates again on the next read.
+     * For a montage that stops being the one displayed.
+     */
+    releaseScratch (): Promise<void>
+    /**
      * Level 1 of the three-level cache lifecycle: ask the service to drop the
      * worker-side signal-array views and cancel in-flight caching, keeping
      * the mutex layout (and the underlying SAB allocation) intact for a
@@ -1287,6 +1292,10 @@ export interface BiosignalMontageService extends AssetService {
      * @returns Promise that resolves as true if the worker holds the new channels, false if the remap was refused.
      */
     remapChannels (): Promise<boolean>
+    /**
+     * Drop the working memory the worker keeps between reads. A worker not running keeps none, so nothing is sent.
+     */
+    releaseScratch (): Promise<void>
     /**
      * Shut the worker down if the service starts it on demand. What the service was set up with is kept, and the next
      * request that needs a worker starts a new one and sets it up again, filters included.
@@ -2194,6 +2203,11 @@ export type MontageWorkerCommission = {
     }
     /** Release the momery used by the cache in this montage. */
     'release-cache': WorkerMessage['data']
+    /**
+     * Drop the working memory the montage keeps between reads. The cache and its coupling are untouched, and the next
+     * read allocates the memory again.
+     */
+    'release-scratch': WorkerMessage['data']
     /** Level 1 of the three-level cache lifecycle: drop signal-array views and
      *  cancel in-flight caching, but preserve the mutex layout (and the SAB
      *  allocation, when one is in use). The worker stays ready to be cheaply

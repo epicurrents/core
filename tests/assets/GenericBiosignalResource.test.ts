@@ -689,6 +689,7 @@ describe('GenericBiosignalResource', () => {
             destroy: vi.fn().mockResolvedValue(undefined),
             name,
             onPropertyChange: vi.fn(),
+            releaseScratch: vi.fn().mockResolvedValue(undefined),
             removeAllEventListeners: vi.fn(),
             stopCachingSignals: vi.fn(),
             updateFilters: vi.fn().mockResolvedValue({ success: true }),
@@ -705,6 +706,23 @@ describe('GenericBiosignalResource', () => {
             expect(resource.activeMontage).toBeNull()
             expect(removed.destroy).toHaveBeenCalled()
             expect(kept.destroy).not.toHaveBeenCalled()
+        })
+
+        it('should have a montage release its working memory when it stops being the active one', async () => {
+            const resource = new TestBiosignalResource('Test', 'eeg')
+            const first = montage('first')
+            const second = montage('second')
+            resource.montages = [first, second]
+            await resource.setActiveMontage('first')
+            expect(first.releaseScratch).not.toHaveBeenCalled()
+            await resource.setActiveMontage('second')
+            expect(first.releaseScratch).toHaveBeenCalledTimes(1)
+            expect(second.releaseScratch).not.toHaveBeenCalled()
+            // A release that fails costs the saving and nothing else.
+            second.releaseScratch.mockRejectedValue(new Error('worker gone'))
+            await resource.setActiveMontage(null)
+            expect(second.releaseScratch).toHaveBeenCalledTimes(1)
+            expect(resource.activeMontage).toBeNull()
         })
 
         it('should keep another active montage and refuse a montage it does not have', async () => {

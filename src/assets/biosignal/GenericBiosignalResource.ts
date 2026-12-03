@@ -697,6 +697,18 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     }
 
     /**
+     * Have a montage that stops being the active one drop the working memory its worker keeps between reads, so only
+     * the displayed montage holds any. Not awaited: the switch does not depend on it, and a worker that cannot answer
+     * loses nothing but the saving.
+     * @param montage - The montage that was active.
+     */
+    protected _releaseMontageScratch (montage: BiosignalMontage | null) {
+        montage?.releaseScratch().catch((error: unknown) => {
+            Log.debug(`Releasing the working memory of montage ${montage.name} failed: ${error}`, SCOPE)
+        })
+    }
+
+    /**
      * Look up a derivation's effective sampling rate from its first active input. Treats `active`
      * as either a bare index, an `[index, weight]` pair, or a list of either. Returns 0 when no
      * usable input is found — callers should treat that as "drop this derivation from sizing".
@@ -1422,6 +1434,7 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             if (this._activeMontage) {
                 this._activeMontage.stopCachingSignals()
             }
+            this._releaseMontageScratch(prevMontage)
             this._setPropertyValue('activeMontage', null)
             return
         }
@@ -1446,6 +1459,7 @@ export default abstract class GenericBiosignalResource extends GenericResource i
                 // call, silently breaking redraws for the rest of the session.
                 prevMontage?.removeAllEventListeners()
                 this._activeMontage?.stopCachingSignals()
+                this._releaseMontageScratch(prevMontage)
                 this._setPropertyValue('activeMontage', this._montages[montage as number])
                 // Relay channel updates to the resource listeners.
                 this._activeMontage?.onPropertyChange('channels', () => {

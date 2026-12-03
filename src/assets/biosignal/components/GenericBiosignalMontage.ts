@@ -539,6 +539,10 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
         await this._service?.unload(config?.removeFromManager)
     }
 
+    async releaseScratch () {
+        await this._service?.releaseScratch()
+    }
+
     /**
      * Level 1 of the three-level cache lifecycle. Delegates to the service's
      * own Level 1 path, which keeps the montage worker's mutex coupling intact

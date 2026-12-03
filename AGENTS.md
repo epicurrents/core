@@ -224,7 +224,7 @@ A service with a real worker starts it **on demand**. Construction keeps the fac
 
 The deferred setup is started from inside a host's call, which a reactive UI framework may route through a proxy of the service, so every object read off `this` there is a proxy that cannot be posted. The montage config, the setup channels and the coupled input properties are therefore copied to plain data when the commission is built.
 
-Worker action map ([src/workers/montage.worker.ts](src/workers/montage.worker.ts)): `get-signals`, `invalidate-cache`, `map-channels`, `release-cache`, `release-signal-arrays`, `reset-network`, `set-buffer-range`, `set-interruptions`, `set-filters`, `setup-cache`, `setup-input-cache`, `setup-input-mutex`, `setup-worker`, `shutdown`, `update-settings`. The substitute answers the same fifteen, four of them differently — see [Worker commission design](#worker-commission-design).
+Worker action map ([src/workers/montage.worker.ts](src/workers/montage.worker.ts)): `get-signals`, `invalidate-cache`, `map-channels`, `release-cache`, `release-scratch`, `release-signal-arrays`, `reset-network`, `set-buffer-range`, `set-interruptions`, `set-filters`, `setup-cache`, `setup-input-cache`, `setup-input-mutex`, `setup-worker`, `shutdown`, `update-settings`. The substitute answers the same sixteen, four of them differently — see [Worker commission design](#worker-commission-design).
 
 `setupWorker` initialises a `MontageProcessor` in the worker with the channel config and module settings. `get-signals` → `MontageProcessor.getSignals(range, config)` → derived `Float32Array[]` → transferred back.
 
@@ -467,6 +467,7 @@ export type MontageWorkerCommission = {
     'get-signals':              WorkerMessage['data'] & { range: number[], config?: …, montage?: string }
     'map-channels':             WorkerMessage['data'] & { config: ConfigMapChannels }
     'release-cache':            WorkerMessage['data']
+    'release-scratch':          WorkerMessage['data']
     'release-signal-arrays':    WorkerMessage['data']
     // …
 }
@@ -703,11 +704,13 @@ The montage and trend workers read the reader's window from another thread. Rout
 
 1. read the epoch (must be even),
 2. read window ranges + signal views via the **sync accessors** (`inputRangeStartSync` / `inputRangeEndSync` / `inputSignalsSync` — documented seqlock-only, valid only across a synchronous read),
-3. copy what the derivation will read into per-signal scratch buffers (`_copyInput` for the montage): the filter-padded part of each displayed channel, for its active and reference signals,
+3. copy what the derivation will read into a scratch buffer (`_copyInput` for the montage): the filter-padded part of each displayed channel, for its active and reference signals,
 4. re-read the epoch — unchanged → consistent; changed or odd → discard and answer the view-anchored empty part (`_emptyPartFor`),
 5. derive from the copy (`_derivePartFromInput`), outside the bracket.
 
-The montage brackets the copy and not the derivation because the reader writes the cache every few tens of milliseconds while it fills a whole recording, and a derivation over hundreds of channels with filter padding takes longer than that gap: inside the bracket, nearly every read on a dense recording would collide with a write and nothing would draw until the fill ended. The copy takes a few milliseconds, so it fits between writes. The scratch buffers grow to the widest part read and are reused by every later read, so the copy leaves no garbage. Copy and derivation run without yielding, which is what lets every read on the processor share them.
+The montage brackets the copy and not the derivation because the reader writes the cache every few tens of milliseconds while it fills a whole recording, and a derivation over hundreds of channels with filter padding takes longer than that gap: inside the bracket, nearly every read on a dense recording would collide with a write and nothing would draw until the fill ended. The copy takes a few milliseconds, so it fits between writes. The scratch buffer grows to the largest read so far and is reused by every later read, so the copy leaves no garbage. Copy and derivation run without yielding, which is what lets every read on the processor share it.
+
+Two things bound the scratch. A read needing more than `MontageProcessor.INPUT_SCRATCH_MAX_SAMPLES`, summed over its input signals, copies each signal into a buffer of its own that goes with the read, so a long range derived once does not leave a copy of the recording behind. And the resource sends `release-scratch` to a montage that stops being the active one, so only the displayed montage holds a buffer; the processor drops it on `release-signal-arrays` as well.
 
 No lock, no writer starvation; a collision costs one wasted copy. The clamp-inversion class (`cacheStart > cacheEnd`) dies structurally — inverted arithmetic can only arise from mixing pre- and post-mutation metadata, which the epoch check discards. Trend validates its reads in its processor's SAB branch the same way, with the computation inside the bracket.
 

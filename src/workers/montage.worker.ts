@@ -45,6 +45,7 @@ export class MontageWorker extends BaseWorker {
         ['invalidate-cache', this.invalidateCache],
         ['map-channels', this.mapChannels],
         ['release-cache', this.releaseCache],
+        ['release-scratch', this.releaseScratch],
         ['release-signal-arrays', this.releaseSignalArrays],
         ['reset-network', this.resetNetwork],
         ['set-buffer-range', this.setBufferRange],
@@ -191,6 +192,16 @@ export class MontageWorker extends BaseWorker {
     async releaseCache (msgData: WorkerMessage['data']) {
         await this._montage?.releaseCache()
         Log.debug(`Cache released.`, SCOPE)
+        return this._success(msgData)
+    }
+    /**
+     * Drop the working memory the montage keeps between reads. Nothing else changes, and the next read allocates it
+     * again.
+     * @param msgData - Data property from the message to the worker.
+     * @returns True if action was successful, false otherwise.
+     */
+    async releaseScratch (msgData: WorkerMessage['data']) {
+        this._montage?.releaseScratch()
         return this._success(msgData)
     }
     /**
