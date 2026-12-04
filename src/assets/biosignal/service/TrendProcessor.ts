@@ -41,6 +41,34 @@ const YIELD_EVERY = 5
  */
 const EPOCH_UNAVAILABLE = Symbol('epoch-unavailable')
 
+/**
+ * FFT resources of one frequency-domain trend (spectrogram, ratio, pdbsi), created once in `setupTrend` and reused
+ * across its epochs.
+ */
+type TrendFftResources = {
+    /** Spectrogram output bin count, one per Hz up to `maxFreqHz`. Unused by ratio and pdbsi. */
+    bins: number
+    /** Reused channel-slice scratch for pdbsi, sized to one epoch at `inputSr`. */
+    epochBuf: Float32Array
+    fft: FFT
+    /** Reused FFT output buffer of interleaved real and imaginary parts. */
+    fftOut: Float64Array
+    /** Input sampling rate the FFT is sized for. */
+    inputSr: number
+    /** Reused zero-padded FFT input buffer, sized to `fft.size`. */
+    padded: Float32Array
+    /** 0.5 Hz zero-phase highpass applied before the FFT to remove reference-electrode drift. */
+    preFilter: SOSFilter
+    /**
+     * Hann window over the first `windowLength` samples and zero beyond, sized to `fft.size`. The window has to span
+     * the samples of the epoch and not the padded buffer: an epoch that ends where the window is still open is cut
+     * off at a step, and the step leaks into every bin.
+     */
+    window: Float64Array
+    /** Number of samples `window` currently spans. */
+    windowLength: number
+}
+
 export default class TrendProcessor {
     /** Names of trends whose computation has been cancelled between epochs. */
     protected _cancelledTrends = new Set<string>()
@@ -54,25 +82,10 @@ export default class TrendProcessor {
     /**
      * Per-trend FFT resources for frequency-domain trends (spectrogram, ratio, pdbsi).
      * Created once in `setupTrend` and reused across all epochs to avoid repeated
-     * twiddle-factor allocation.
-     *
-     * `bins` and `rawBinsPerOutput` apply only to spectrogram output; ratio and pdbsi
-     * read directly from the raw FFT bins using `Hz → bin = round(Hz × fftSize / fs)`.
+     * twiddle-factor allocation. Every type reads the raw FFT bins by frequency, using
+     * `Hz → bin = round(Hz × fftSize / fs)`.
      */
-    protected _fftCache = new Map<string, {
-        fft:              FFT
-        hann:             Float64Array
-        fftOut:           Float64Array   // reused output buffer
-        inputSr:          number         // input sampling rate used to size the FFT
-        bins:             number         // spectrogram output bin count = maxFreqHz (one per Hz)
-        rawBinsPerOutput: number         // raw FFT bins averaged into each spectrogram output bin
-        /** 0.5 Hz zero-phase highpass applied before FFT to remove reference-electrode drift. */
-        preFilter:        SOSFilter
-        /** Reused zero-padded FFT input buffer, sized to `fft.size`. */
-        padded:           Float32Array
-        /** Reused channel-slice scratch for pdbsi (sized to one epoch at inputSr). */
-        epochBuf:         Float32Array
-    }>()
+    protected _fftCache = new Map<string, TrendFftResources>()
     /**
      * Input side: the EDF reader's output SAB viewed as a read-only input, or a plain
      * `BiosignalCache` when SharedArrayBuffer is not available.
@@ -343,7 +356,7 @@ export default class TrendProcessor {
             return null
         }
         const band = trendProps.band ?? [1, 4]
-        const { fft, hann, fftOut, inputSr, preFilter, padded, epochBuf } = fftRes
+        const inputSr = fftRes.inputSr
         // Use the configured channel-0 sampling rate when available — `allSignals[0]` may
         // be an annotation channel with length 0, in which case `length / cacheDuration`
         // would be 0 even though every actual signal channel has data.
@@ -373,14 +386,8 @@ export default class TrendProcessor {
         let total = 0
         let nPairs = 0
         for (const [leftIdx, rightIdx] of pairs) {
-            const pL = this._pdbsiBandPower(
-                allSignals, leftIdx, startSample, sliceLen, carSlice,
-                preFilter, padded, epochBuf, fft, hann, fftOut, inputSr, band
-            )
-            const pR = this._pdbsiBandPower(
-                allSignals, rightIdx, startSample, sliceLen, carSlice,
-                preFilter, padded, epochBuf, fft, hann, fftOut, inputSr, band
-            )
+            const pL = this._pdbsiBandPower(allSignals, leftIdx, startSample, sliceLen, carSlice, fftRes, band)
+            const pR = this._pdbsiBandPower(allSignals, rightIdx, startSample, sliceLen, carSlice, fftRes, band)
             if (pL === null || pR === null) {
                 continue
             }
@@ -580,27 +587,24 @@ export default class TrendProcessor {
                 Log.warn(`Trend '${name}': FFT not initialised for spectrogram.`, SCOPE)
                 return null
             }
-            const { fft, hann, fftOut, bins, rawBinsPerOutput, preFilter, padded } = fftRes
-            // Remove reference-electrode drift before FFT. filtfilt is zero-phase
-            // so it doesn't shift spectral peaks within the epoch.
-            const filtered = preFilter.filtfilt(derived)
-            padded.fill(0)
-            const copyLen = Math.min(filtered.length, fft.size)
-            for (let i = 0; i < copyLen; i++) padded[i] = filtered[i]
-            fft.forward(padded, fftOut, hann)
-            // Aggregate raw FFT bins into fixed output bins (one per Hz).
-            // Each output bin k covers raw FFT bins [k*bpo .. (k+1)*bpo - 1].
-            // Short epochs: rawBinsPerOutput=1 (no aggregation).
-            // Long epochs: rawBinsPerOutput>1 (average multiple raw bins).
+            const { fft, fftOut, bins, inputSr } = fftRes
+            this._transformEpoch(derived, fftRes)
+            // Output bin k is the mean power of the raw FFT bins from k to k + 1 Hz. The raw bins are picked by
+            // frequency and not by a fixed count per output bin, because the FFT size is a power of two and so
+            // seldom holds a whole number of raw bins per Hz: a fixed count stretches or squeezes the frequency axis.
+            const half = fft.size >>> 1
+            const rawBinsPerHz = fft.size/inputSr
             const power = new Array<number>(bins)
             for (let k = 0; k < bins; k++) {
+                const first = Math.round(k*rawBinsPerHz)
+                const end = Math.min(half, Math.max(first + 1, Math.round((k + 1)*rawBinsPerHz)))
                 let sum = 0
-                const start = k * rawBinsPerOutput
-                for (let j = 0; j < rawBinsPerOutput; j++) {
-                    const idx = (start + j) * 2
-                    sum += fftOut[idx] * fftOut[idx] + fftOut[idx + 1] * fftOut[idx + 1]
+                for (let j = first; j < end; j++) {
+                    const idx = j*2
+                    sum += fftOut[idx]*fftOut[idx] + fftOut[idx + 1]*fftOut[idx + 1]
                 }
-                power[k] = sum / rawBinsPerOutput
+                // A bin above the Nyquist frequency holds no raw bins and no power.
+                power[k] = end > first ? sum/(end - first) : 0
             }
             return power
         }
@@ -610,25 +614,12 @@ export default class TrendProcessor {
                 Log.warn(`Trend '${name}': FFT not initialised for ratio.`, SCOPE)
                 return null
             }
-            const { fft, hann, fftOut, inputSr, preFilter, padded } = fftRes
+            const { fft, fftOut, inputSr } = fftRes
             // Defaults match TAR (theta / alpha), which is what the EEG-module threshold
             // default (0.26 per van Stigt 2023) is calibrated for.
             const numBand = trendProps.numeratorBand ?? [4, 8]
             const denBand = trendProps.denominatorBand ?? [8, 13]
-            // Subtract the epoch mean before filtering. The 0.5 Hz pre-filter cannot fully
-            // settle a multi-MV DC offset within a 2-s epoch, so residual DC leaks into the
-            // band-power integrations via the Hann-window side-lobes and dominates the
-            // result — yielding a near-constant ratio across all epochs. Mirrors the
-            // `computeAmplitudeIntegratedEpoch` demean for the same reason.
-            let sum = 0
-            for (let i = 0; i < derived.length; i++) sum += derived[i]
-            const mean = sum / derived.length
-            for (let i = 0; i < derived.length; i++) derived[i] -= mean
-            const filtered = preFilter.filtfilt(derived)
-            padded.fill(0)
-            const copyLen = Math.min(filtered.length, fft.size)
-            for (let i = 0; i < copyLen; i++) padded[i] = filtered[i]
-            fft.forward(padded, fftOut, hann)
+            this._transformEpoch(derived, fftRes)
             const pNum = this._integrateBandPower(fftOut, fft.size, inputSr, numBand)
             const pDen = this._integrateBandPower(fftOut, fft.size, inputSr, denBand)
             const total = pNum + pDen
@@ -718,13 +709,7 @@ export default class TrendProcessor {
         startSample: number,
         sliceLen: number,
         carSlice: Float32Array | null,
-        preFilter: SOSFilter,
-        padded: Float32Array,
-        epochBuf: Float32Array,
-        fft: FFT,
-        hann: Float64Array,
-        fftOut: Float64Array,
-        inputSr: number,
+        fftRes: TrendFftResources,
         band: [number, number],
     ): number | null {
         const sig = allSignals[channelIdx]
@@ -737,7 +722,7 @@ export default class TrendProcessor {
             return null
         }
         const span = s1 - s0
-        const view = epochBuf.subarray(0, span)
+        const view = fftRes.epochBuf.subarray(0, span)
         if (carSlice && carSlice.length === sliceLen) {
             const offset = s0 - startSample
             for (let i = 0; i < span; i++) {
@@ -748,22 +733,49 @@ export default class TrendProcessor {
                 view[i] = sig[s0 + i]
             }
         }
-        // Subtract the per-channel epoch mean. CAR removes the common DC across channels but
-        // leaves each electrode's individual offset; the 0.5 Hz HP can't fully settle that
-        // offset within one epoch, and the residual leaks through the FFT making every channel
-        // contribute near-identical band power — collapsing pdBSI to ~0 regardless of asymmetry.
+        // The transform subtracts the channel's own epoch mean, which an average reference leaves in place: it
+        // removes only the offset the channels share.
+        this._transformEpoch(view, fftRes)
+        return this._integrateBandPower(fftRes.fftOut, fftRes.fft.size, fftRes.inputSr, band)
+    }
+
+    /**
+     * Transform one epoch's samples into `fftRes.fftOut`: subtract the epoch mean, apply the pre-filter, window the
+     * samples and run the FFT on them zero-padded to its size.
+     *
+     * The mean is subtracted because the 0.5 Hz pre-filter cannot settle a large DC offset within one epoch. What it
+     * leaves leaks through the window's side-lobes into the lowest bins, where it outweighs the signal: a spectrogram
+     * epoch then holds most of its power there, and a band-power ratio or asymmetry comes out near-constant.
+     * @param samples - The epoch's samples; the mean is subtracted in place.
+     * @param fftRes - The trend's FFT resources.
+     */
+    protected _transformEpoch (samples: Float32Array, fftRes: TrendFftResources) {
+        const { fft, fftOut, padded, preFilter, window } = fftRes
         let sum = 0
-        for (let i = 0; i < span; i++) sum += view[i]
-        const mean = sum / span
-        for (let i = 0; i < span; i++) view[i] -= mean
-        const filtered = preFilter.filtfilt(view)
+        for (let i = 0; i < samples.length; i++) {
+            sum += samples[i]
+        }
+        const mean = samples.length ? sum/samples.length : 0
+        for (let i = 0; i < samples.length; i++) {
+            samples[i] -= mean
+        }
+        // filtfilt is zero-phase, so it does not shift spectral peaks within the epoch.
+        const filtered = preFilter.filtfilt(samples)
+        const length = Math.min(filtered.length, fft.size)
+        if (length !== fftRes.windowLength) {
+            // An epoch clipped by the end of the recording or by the caching frontier is shorter than the rest.
+            const scale = length > 1 ? 2*Math.PI/(length - 1) : 0
+            for (let i = 0; i < length; i++) {
+                window[i] = length > 1 ? 0.5*(1 - Math.cos(scale*i)) : 1
+            }
+            window.fill(0, length)
+            fftRes.windowLength = length
+        }
         padded.fill(0)
-        const copyLen = Math.min(filtered.length, fft.size)
-        for (let i = 0; i < copyLen; i++) {
+        for (let i = 0; i < length; i++) {
             padded[i] = filtered[i]
         }
-        fft.forward(padded, fftOut, hann)
-        return this._integrateBandPower(fftOut, fft.size, inputSr, band)
+        fft.forward(padded, fftOut, window)
     }
 
     /** Set the cancellation flag; the loop exits before the next epoch starts. */
@@ -934,26 +946,22 @@ export default class TrendProcessor {
             if (inputSr > 0) {
                 const epochSamples = Math.round(props.epochLength * inputSr)
                 const fftSize = 1 << Math.ceil(Math.log2(epochSamples))
-                // Spectrogram-specific output binning. Ratio and pdbsi read raw bins
-                // directly via Hz→bin conversion, so these values are unused for them.
-                const maxFreq = props.maxFreqHz ?? 30
-                const rawBinsPerOutput = Math.max(1, Math.round(fftSize / inputSr))
-                const bins = maxFreq
                 const fft = new FFT(fftSize)
                 // 2nd-order Butterworth highpass at 0.5 Hz. Removes slow reference-
                 // electrode drift (movement, impedance change) that would otherwise
                 // inflate the delta bin and mask genuine sleep/wake differences.
                 const preFilter = new SOSFilter(butterHighpass(2, 0.5, inputSr))
                 this._fftCache.set(name, {
+                    bins: props.maxFreqHz ?? 30,
+                    epochBuf: new Float32Array(epochSamples),
                     fft,
-                    hann:             FFT.hann(fftSize),
-                    fftOut:           new Float64Array(fftSize * 2),
+                    fftOut: new Float64Array(fftSize*2),
                     inputSr,
-                    bins,
-                    rawBinsPerOutput,
+                    padded: new Float32Array(fftSize),
                     preFilter,
-                    padded:           new Float32Array(fftSize),
-                    epochBuf:         new Float32Array(epochSamples),
+                    // Built for the first epoch transformed.
+                    window: new Float64Array(fftSize),
+                    windowLength: 0,
                 })
                 Log.debug(`Trend '${name}' FFT: type=${type} size=${fftSize}, inputSr=${inputSr}.`, SCOPE)
             }

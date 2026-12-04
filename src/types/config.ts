@@ -429,7 +429,10 @@ export type CommonBiosignalSettings = {
             /** Apply Common Average Reference before the FFT (recommended for noisy refs). */
             averageReference: boolean
         }
-        /** Power spectrogram trend settings. */
+        /**
+         * Power spectrogram trend settings. How the computed power is drawn is not among them: a setting that does not
+         * change what the trend worker computes belongs to the application displaying the trend.
+         */
         spectrogram?: {
             /** Epoch length in seconds (controls time resolution), or `0` to derive one from {@link epochScaling}. */
             epochLength: number
@@ -448,8 +451,6 @@ export type CommonBiosignalSettings = {
             epochStep: number
             /** Upper frequency limit in Hz (bins above this are discarded). */
             maxFreqHz: number
-            /** Visualisation mode. `power` = brightness encodes power; `proportion` = column height encodes relative share. */
-            mode: 'power' | 'proportion'
             /**
              * Use Common Average Reference (mean of all channels) instead of the
              * configured reference channel. Reduces artefacts from a single noisy

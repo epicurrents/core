@@ -1,5 +1,6 @@
 /**
- * Unit tests for TrendProcessor: how far a computation runs when the signal it covers is only partly cached.
+ * Unit tests for TrendProcessor: how far a computation runs when the signal it covers is only partly cached, and what
+ * the spectrogram makes of an offset signal.
  * @package    epicurrents/core
  * @copyright  2026 Sampsa Lohi
  * @license    Apache-2.0
@@ -66,5 +67,76 @@ describe('TrendProcessor', () => {
         const complete = messages.find(m => m.action === 'trend-complete')
         expect(complete).toBeDefined()
         expect(complete?.computedUpTo).toBeUndefined()
+    })
+})
+
+describe('TrendProcessor spectrogram', () => {
+    /**
+     * One epoch of a 30-bin spectrogram of `wave`, in volts by seconds, read against a silent reference.
+     * @param samplingRate - Sampling rate of both channels in Hz.
+     * @param epochLength - Epoch length in seconds.
+     * @param wave - The source channel's signal.
+     */
+    const spectrogramEpoch = async (samplingRate: number, epochLength: number, wave: (time: number) => number) => {
+        const source = Float32Array.from({ length: DURATION*samplingRate }, (_v, i) => wave(i/samplingRate))
+        const cache = {
+            asCachePart: () => ({ signals: [{ data: source }, { data: new Float32Array(source.length) }] }),
+            outputRangeEnd: DURATION,
+            outputRangeStart: 0,
+        } as unknown as SignalDataCache
+        const processor = new TrendProcessor(
+            { trends: { spectrogram: {} } } as unknown as CommonBiosignalSettings,
+            () => {},
+        )
+        processor.setupWithCache(cache, DURATION, DURATION)
+        ;(processor as unknown as { _inputChannelSamplingRates: number[] })._inputChannelSamplingRates = [
+            samplingRate, samplingRate,
+        ]
+        processor.setupTrend('spectrogram', {
+            derivation: { referenceChannels: [1], sourceChannels: [0], type: 'spectrogram' },
+            epochLength,
+            maxFreqHz: 30,
+            samplingRate: 1/epochLength,
+        } as Parameters<TrendProcessor['setupTrend']>[1])
+        const compute = (processor as unknown as {
+            _computeTrendEpochValues: (name: string, index: number, quality: object) => Promise<number[] | null>
+        })._computeTrendEpochValues.bind(processor)
+        const power = await compute('spectrogram', 1, {})
+        expect(power).not.toBeNull()
+        return power!
+    }
+    const peakBin = (power: number[]) => power.indexOf(Math.max(...power))
+
+    it('keeps an offset out of the lowest bins', async () => {
+        // A rhythm riding on a 2 mV offset. Its frequency and phase leave the epoch ending mid-cycle, as a recorded
+        // rhythm does.
+        const power = await spectrogramEpoch(
+            SAMPLING_RATE, 3, time => 2e-3 + 20e-6*Math.sin(2*Math.PI*10.3*time + 0.7),
+        )
+        expect(peakBin(power)).toBe(10)
+        expect(power[0]).toBeLessThan(power[10]/100)
+    })
+
+    it('keeps a large slow wave from leaking over a small fast rhythm', async () => {
+        // None of these epochs is a power of two samples long, so each is zero-padded for the FFT.
+        for (const [samplingRate, epochLength] of [[100, 3], [250, 5], [500, 10]]) {
+            const power = await spectrogramEpoch(samplingRate, epochLength, time => (
+                60e-6*Math.sin(2*Math.PI*1.7*time + 0.4) + 3e-6*Math.sin(2*Math.PI*20.5*time + 1)
+            ))
+            const floor = Math.max(...power.slice(12, 18), ...power.slice(23, 28))
+            expect(power[20]).toBeGreaterThan(1000*floor)
+        }
+    })
+
+    it('puts a rhythm in the bin of its frequency at any sampling rate', async () => {
+        // At 200, 300 and 400 Hz the FFT holds a fractional number of raw bins per Hz.
+        for (const samplingRate of [200, 250, 300, 400, 1000]) {
+            for (const frequency of [10.5, 20.5, 28.5]) {
+                const power = await spectrogramEpoch(
+                    samplingRate, 2, time => 20e-6*Math.sin(2*Math.PI*frequency*time + 0.3),
+                )
+                expect(peakBin(power)).toBe(Math.floor(frequency))
+            }
+        }
     })
 })
