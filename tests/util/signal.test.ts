@@ -957,6 +957,61 @@ describe('Signal utilities', () => {
             expect(result.magnitudes.length).toBeGreaterThan(0)
             expect(Math.max(...result.frequencyBins)).toBeLessThanOrEqual(samplingRate/2)
         })
+
+        it('should report how many bins share an estimate', () => {
+            const samplingRate = 1000
+            // A signal of at least one block: two bins.
+            const long = fftAnalysis(new Float32Array(generateSineWave(samplingRate, 5, [10, 1])), samplingRate)
+            expect(long.bandwidth).toBeCloseTo(2*long.resolution, 10)
+            // A tenth of a second, zero-padded to a block: the window resolves 10 Hz, whatever the bin spacing.
+            const short = fftAnalysis(new Float32Array(generateSineWave(samplingRate, 0.1, [10, 1])), samplingRate)
+            expect(short.bandwidth).toBeCloseTo(20, 10)
+        })
+
+        it('should keep a large slow wave from leaking over a small fast rhythm', () => {
+            const samplingRate = 250
+            // Shorter than a block, a whole number of half blocks, and lengths that leave a tail past the block grid.
+            for (const length of [250, 400, 1024, 2500, 2600, 7500]) {
+                const signal = Float32Array.from({ length }, (_v, i) => (
+                    60*Math.sin(2*Math.PI*1.7*i/samplingRate + 0.4) + 3*Math.sin(2*Math.PI*20*i/samplingRate + 1)
+                ))
+                const { psds, resolution } = fftAnalysis(signal, samplingRate)
+                const floor = Math.max(...psds.slice(Math.round(25/resolution), Math.round(30/resolution)))
+                expect(psds[Math.round(20/resolution)]).toBeGreaterThan(1000*floor)
+            }
+        })
+
+        it('should read a short signal on the power scale of a long one', () => {
+            const samplingRate = 250
+            let seed = 11
+            const noise = Float32Array.from({ length: 7500 }, () => {
+                seed = (seed*1664525 + 1013904223) % 4294967296
+                return seed/4294967296 - 0.5
+            })
+            const meanPower = (signal: Float32Array) => {
+                const { psds } = fftAnalysis(signal, samplingRate)
+                return psds.slice(1).reduce((sum, psd) => sum + psd, 0)/(psds.length - 1)
+            }
+            // The mean of a handful of half-second pieces, each a single noisy estimate.
+            let short = 0
+            for (let i = 0; i < 20; i++) {
+                short += meanPower(noise.subarray(i*125, (i + 1)*125))/20
+            }
+            const ratio = short/meanPower(noise)
+            expect(ratio).toBeGreaterThan(0.5)
+            expect(ratio).toBeLessThan(2)
+        })
+
+        it('should read every sample of a signal that leaves a tail past the block grid', () => {
+            const samplingRate = 250
+            // Silence but for a burst in the last fifth of a second, which lies past the last half-block step.
+            const signal = new Float32Array(2600)
+            for (let i = 2550; i < 2600; i++) {
+                signal[i] = Math.sin(2*Math.PI*20*i/samplingRate)
+            }
+            const { psds, resolution } = fftAnalysis(signal, samplingRate)
+            expect(psds[Math.round(20/resolution)]).toBeGreaterThan(0)
+        })
     })
 
     describe('filterSignal', () => {

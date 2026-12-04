@@ -673,55 +673,65 @@ export const concatTypedNumberArrays = <T extends TypedNumberArray>(...parts: T[
  * Perform an FFT analysis on the given signal sample using Welch's method.
  * @param signal - signal data as Float32Array
  * @param samplingRate - sampling rate of the signal data
- * @returns an object containing the resolution, frequency bins, magnitudes, phases and PSDs
+ * @returns an object containing the resolution, bandwidth, frequency bins, magnitudes, phases and PSDs
  * @remarks
- * Uses Welch's method (50 % overlap between segments) for noise reduction.
+ * Uses Welch's method for noise reduction: the signal is read in blocks half a block apart, each under a Hann window,
+ * and the blocks' magnitudes are averaged. A last block is aligned to the end of the signal where the half-block grid
+ * leaves a tail, so that every sample is read. A signal shorter than a block is one block, zero-padded.
+ *
+ * The window always spans the samples a block holds and never the padding. Samples that end where the window is still
+ * open are cut off at a step, and the step leaks into every bin: a strong slow wave then raises the floor a faster
+ * rhythm is read against.
+ *
  * The FFT instance is created once per call and its pre-computed twiddle factors
  * are reused across all segments, avoiding the cost of repeated initialisation.
  */
 export const fftAnalysis = (signal: Float32Array, samplingRate: number): FftAnalysisResult => {
     if (!signal.length || !samplingRate) {
-        return { frequencyBins: [], magnitudes: [], phases: [], psds: [], resolution: 0 }
+        return { bandwidth: 0, frequencyBins: [], magnitudes: [], phases: [], psds: [], resolution: 0 }
     }
     // Block length: next power of 2 ≥ 2 × samplingRate (≥ 0.5 Hz resolution).
     const radixBase = Math.ceil(Math.log2(2 * samplingRate))
     const blockLen = 2 ** radixBase
-    const padLen = blockLen - signal.length % blockLen
-    const padStart = new Float32Array(Math.floor(padLen / 2))
-    const padEnd   = new Float32Array(padLen - padStart.length)
-    const sigBlocks: Float32Array[] = []
+    const blockStarts: number[] = []
+    let window: Float64Array
+    // A window over fewer samples passes less of the signal's power, in proportion to its span. The magnitudes of a
+    // short signal are scaled back up by this, so that its power density reads on the scale of a full block's.
+    let gain = 1
     if (signal.length < blockLen) {
-        sigBlocks.push(concatTypedNumberArrays(signal, new Float32Array(padLen)))
-        sigBlocks.push(concatTypedNumberArrays(padStart, signal, padEnd))
-        sigBlocks.push(concatTypedNumberArrays(new Float32Array(padLen), signal))
-    } else {
-        const nBlocks = Math.floor(signal.length / blockLen) * 2 + 1
-        sigBlocks.push(concatTypedNumberArrays(padStart, signal.subarray(0, blockLen - padStart.length)))
-        for (let i = 1; i < nBlocks - 1; i++) {
-            sigBlocks.push(signal.subarray(
-                (i / 2) * blockLen - padStart.length,
-                ((i / 2) + 1) * blockLen - padStart.length
-            ))
+        window = new Float64Array(blockLen)
+        if (signal.length > 1) {
+            window.set(FFT.hann(signal.length))
+        } else {
+            window[0] = 1
         }
-        sigBlocks.push(concatTypedNumberArrays(signal.subarray(
-            ((nBlocks - 1) / 2) * blockLen - padStart.length
-        ), padEnd))
+        gain = Math.sqrt(blockLen/signal.length)
+        blockStarts.push(0)
+    } else {
+        window = FFT.hann(blockLen)
+        const lastStart = signal.length - blockLen
+        for (let start = 0; start <= lastStart; start += blockLen/2) {
+            blockStarts.push(start)
+        }
+        if (blockStarts[blockStarts.length - 1] < lastStart) {
+            blockStarts.push(lastStart)
+        }
     }
     // Create FFT instance ONCE — twiddle factors pre-computed and reused across blocks.
     const fft     = new FFT(blockLen)
-    const hann    = FFT.hann(blockLen)
     const fftOut  = new Float64Array(2 * blockLen)    // reused per block
     const magnitudes = new Float64Array(blockLen)
     const phases     = new Float64Array(blockLen)
-    for (const block of sigBlocks) {
-        fft.forward(block, fftOut, hann)
+    for (const start of blockStarts) {
+        // The transform reads a sample missing from a short signal's block as zero.
+        fft.forward(signal.subarray(start, start + blockLen), fftOut, window)
         for (let k = 0; k < blockLen; k++) {
             const re = fftOut[k * 2], im = fftOut[k * 2 + 1]
-            magnitudes[k] += Math.sqrt(re * re + im * im)
+            magnitudes[k] += gain*Math.sqrt(re * re + im * im)
             phases[k]     += Math.atan2(im, re)
         }
     }
-    const n = sigBlocks.length
+    const n = blockStarts.length
     for (let k = 0; k < blockLen; k++) {
         magnitudes[k] /= n
         phases[k]     /= n
@@ -735,6 +745,7 @@ export const fftAnalysis = (signal: Float32Array, samplingRate: number): FftAnal
         psds.push((magnitudes[i] ** 2) / blockLen)
     }
     return {
+        bandwidth: 2*samplingRate/Math.min(signal.length, blockLen),
         frequencyBins,
         magnitudes: Array.from(magnitudes.subarray(0, finalIndex)),
         phases:     Array.from(phases.subarray(0, finalIndex)),

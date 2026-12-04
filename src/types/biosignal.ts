@@ -2139,6 +2139,13 @@ export type DerivedChannelProperties = (number | number[])[]
  * Properties from an FFT analysis of a signal segment.
  */
 export type FftAnalysisResult = {
+    /**
+     * Width in Hz over which neighbouring bins share their estimate: twice the frequency resolution of the analysis
+     * window, `2 × samplingRate / windowLength`. This is two bins for a signal of at least one block. A shorter signal
+     * is zero-padded to a block, which draws its bins closer together without adding estimates, so its bandwidth
+     * spans more of them.
+     */
+    bandwidth: number
     /** Frequency equivalents for each bin (in Hz). */
     frequencyBins: number[]
     /** Frequency bin magnitudes. */
