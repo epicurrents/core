@@ -1168,6 +1168,30 @@ describe('Signal utilities', () => {
             expect(floatsAreEqual(-1.0, 1.0)).toBe(false)
         })
 
+        it('should call a value equal to its float32 copy in 32-bit mode', () => {
+            // A sampling rate read back from a shared Float32Array against the one it was written from. Scaling by a
+            // power of ten left significands up to 10, where the binary epsilon is ten times too strict.
+            for (const rate of [99.9, 333.3, 499.7, 2/0.3, 4/0.7, 1953.125, 0.7, 12345.678]) {
+                expect(floatsAreEqual(Math.fround(rate), rate, 32)).toBe(true)
+            }
+            expect(floatsAreEqual(99.9, 99.91, 32)).toBe(false)
+        })
+
+        it('should absorb the rounding of one operation at any significand', () => {
+            expect(floatsAreEqual(7*1.1, 7.7)).toBe(true)
+            expect(floatsAreEqual(9*1.1, 9.9)).toBe(true)
+        })
+
+        it('should not change its tolerance tenfold at a power of ten', () => {
+            expect(floatsAreEqual(999, 999.5, 16)).toBe(floatsAreEqual(1000, 1000.5, 16))
+        })
+
+        it('should not call NaN equal to anything', () => {
+            expect(floatsAreEqual(NaN, 0)).toBe(false)
+            expect(floatsAreEqual(0, NaN)).toBe(false)
+            expect(floatsAreEqual(NaN, NaN)).toBe(false)
+        })
+
         it('should not call values of different magnitude equal', () => {
             // Scaling each value by its own exponent compares significands only, which makes any
             // two values sharing a significand equal regardless of how far apart they are.

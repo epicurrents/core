@@ -856,27 +856,29 @@ export const filterSignal = (
 }
 
 /**
- * See if two floats are equal to the given bit precision.
+ * See if two floats are equal to the given bit precision: whether they differ by no more than the format's machine
+ * epsilon relative to the larger of them. A value and its copy rounded to that format always compare equal, so a
+ * 64-bit number can be checked against one read back from a `Float32Array` with `bits` set to 32. The comparison is
+ * relative, so it does not suit values whose meaningful precision is absolute, such as time stamps late in a
+ * recording. NaN equals nothing.
  * @param float1 - One of the floats to test.
  * @param float2 - The other float to test.
  * @param bits - Float bits (either `16`, `32` or default `64`).
  * @returns True/false.
  */
 export const floatsAreEqual = (float1: number, float2: number, bits: 16 | 32 | 64 = 64) => {
-    if (float1 === float2 || (!float1 && !float2)) {
+    if (float1 === float2) {
         return true
+    }
+    if (Number.isNaN(float1) || Number.isNaN(float2)) {
+        return false
     }
     const sigEps = bits === 16 ? FLOAT16_EPS
                  : bits === 32 ? FLOAT32_EPS
                  : FLOAT64_EPS
-    // Both values are scaled by the same exponent, taken from the larger magnitude, so the
-    // comparison is of significands at a common scale. Scaling each by its own exponent would make
-    // any two values with equal significands compare as equal regardless of magnitude.
-    // The magnitude is taken as an absolute value because log10 of a negative number is NaN, and
-    // every comparison against NaN is false.
-    const magnitude = Math.max(Math.abs(float1), Math.abs(float2))
-    const exp = Math.max(1, 10**Math.floor(Math.log10(magnitude)))
-    return Math.abs(float1/exp - float2/exp) < sigEps
+    // The epsilon is the spacing of representable values relative to the value itself, so it is scaled by the
+    // larger magnitude directly. Rounding to the nearest representable value moves a value by at most half that.
+    return Math.abs(float1 - float2) <= sigEps*Math.max(Math.abs(float1), Math.abs(float2))
 }
 
 /**

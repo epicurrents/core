@@ -14,12 +14,15 @@ vi.mock('scoped-event-log', () => ({
     Log: { debug: vi.fn(), error: vi.fn(), warn: vi.fn(), info: vi.fn() }
 }))
 
-vi.mock('../../src/util/signal', () => ({
+// The sampling-rate check runs the real comparison: a stub that always agrees cannot tell a rate the float32 buffer
+// rounded from one that differs.
+vi.mock('../../src/util/signal', async (importOriginal) => ({
     concatTypedNumberArrays: vi.fn(),
-    floatsAreEqual: vi.fn().mockReturnValue(true),
+    floatsAreEqual: (await importOriginal<typeof import('../../src/util/signal')>()).floatsAreEqual,
 }))
 
-vi.mock('../../src/util/constants', () => ({
+vi.mock('../../src/util/constants', async (importOriginal) => ({
+    ...await importOriginal<typeof import('../../src/util/constants')>(),
     NUMERIC_ERROR_VALUE: -1,
 }))
 
@@ -318,6 +321,23 @@ describe('BiosignalMutex', () => {
             // `range.end / samplingRate = 3199 / 99.9977 ≈ 31.9976 ≤ 32`.
             const [, storedEnd] = endCalls[0]
             expect(storedEnd).toBe(dataPartLen)
+        })
+
+        it('accepts a non-integer sampling rate read back from the float32 buffer', async () => {
+            // The buffer holds the rate as a float32 copy of the one the part carries. A comparison too strict to
+            // absorb that rounding called the rates mismatched and filled the channel with zeros instead.
+            const samplingRate = 99.9
+            const { mutex, view } = setupOvershootMutex(3200, samplingRate)
+            expect(view[BiosignalMutex.SIGNAL_SAMPLING_RATE_POS]).not.toBe(samplingRate)
+            const setDataSpy = vi.spyOn(mutex, 'setData')
+            const part = {
+                start: 0,
+                end: 32,
+                signals: [{ data: new Float32Array(3197).fill(1), samplingRate }],
+            }
+            await mutex.insertSignals(part)
+            expect(setDataSpy).toHaveBeenCalledTimes(1)
+            expect((setDataSpy.mock.calls[0][1] as Float32Array).every(value => value === 1)).toBe(true)
         })
 
         it('stores the unclamped endPos when the data fits without truncation', async () => {
