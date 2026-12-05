@@ -442,6 +442,46 @@ describe('GenericSignalReader', () => {
         })
     })
 
+    describe('_readSignalPart on a discontinuous recording', () => {
+        // Two seconds of data over a five-second recording whose length was read from the source, so three seconds
+        // of interruptions in all; the decoder finds them before the first data unit.
+        const makeReader = (decodeResult: Record<string, unknown>) => {
+            const reader = new TestSignalReader()
+            const raw = reader as unknown as Record<string, unknown>
+            raw._discontinuous = true
+            raw._totalRecordingLengthKnown = true
+            reader.testDataOffset = 0
+            reader.testDataUnitDuration = 1
+            reader.testDataUnitSize = 8
+            reader.testDataUnitCount = 2
+            reader.testTotalDataLength = 2
+            reader.testTotalRecordingLength = 5
+            reader.testHeader = {
+                signals: [{ modality: 'eeg', samplingRate: 2 }, { modality: 'eeg', samplingRate: 2 }],
+            }
+            reader.testFile = { data: new File([new Uint8Array(16)], 'part.bin'), dataLength: 2, length: 2, start: 0 }
+            reader.testDecoder = { decodeData: vi.fn().mockReturnValue({
+                interruptions: new Map([[0, 3]]),
+                signals: [[1, 2, 3, 4], [5, 6, 7, 8]],
+                ...decodeResult,
+            }) }
+            return reader
+        }
+
+        it('lifts the restriction once the decoded interruptions account for the total', async () => {
+            const reader = makeReader({})
+            await reader.testReadSignalPart(0, 2)
+            expect(reader.exploredEnd).toBe(-1)
+        })
+
+        it('keeps the restriction when the decoder reports a timing conflict', async () => {
+            const reader = makeReader({ timingConflict: { actualStart: 3, dataUnit: 1, expectedStart: 4 } })
+            await reader.testReadSignalPart(0, 2)
+            expect(reader.exploredEnd).toBe(5)
+            expect(Log.warn).toHaveBeenCalledOnce()
+        })
+    })
+
     describe('getSignals', () => {
         it('should return null when cache not set up', async () => {
             const reader = new TestSignalReader()

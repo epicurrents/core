@@ -17,6 +17,7 @@ import type {
     SignalInterruption,
     SignalInterruptionMap,
     SignalProcessorCache,
+    SignalTimingConflict,
     TypedNumberArray,
     TypedNumberArrayConstructor,
 } from '#types'
@@ -27,6 +28,11 @@ import { GenericBiosignalHeader } from '../biosignal'
 import GenericDataProcessor from './GenericDataProcessor'
 
 const SCOPE = 'SignalFileReader'
+/**
+ * Largest difference, in seconds, at which the interruptions found and the source's total interruption time still
+ * count as equal. Both are sums of time stamp differences, so they differ by rounding only.
+ */
+const INTERRUPTION_TOTAL_TOLERANCE = 1e-3
 
 export default abstract class GenericSignalProcessor extends GenericDataProcessor implements SignalProcessorCache {
 
@@ -40,7 +46,6 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
     protected _discontinuous = false
     /** Map of events as <position in seconds, list of events>. */
     protected _events = new Map<number, AnnotationEventTemplate[]>()
-    /** Map of recording interruptions as <data position, length> in seconds. */
     /**
      * Highest data-unit index up to which the recording has been contiguously decoded. On a
      * discontinuous file without a complete interruption table, the recording-time↔data-time
@@ -51,6 +56,7 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
     protected _exploredUnitEnd = 0
     protected _fileTypeHeader: unknown | null = null
     protected _header: GenericBiosignalHeader | null = null
+    /** Map of recording interruptions as <data position, length> in seconds. */
     protected _interruptions = new Map<number, number>() as SignalInterruptionMap
     /**
      * True when the interruption table was provided complete from trusted external metadata
@@ -58,10 +64,29 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
      * discontinuous files — see {@link _exploredRecordingEnd}.
      */
     protected _interruptionsComplete = false
+    /**
+     * True when the interruptions found within the explored span account for all of the source's
+     * interruption time, so none can remain beyond it. Lifts the exploration restriction like
+     * {@link _interruptionsComplete}, but is revoked if a later decode contradicts it; see
+     * {@link _inferInterruptionsComplete}.
+     */
+    protected _interruptionsInferred = false
     /** List of labels. */
     protected _labels = [] as AnnotationLabelTemplate[]
     protected _sourceDigitalSignals: TypedNumberArray[] | null = null
+    /**
+     * True once a decode has found a data unit starting before the end of the previous one (an overlap or a repeated
+     * time stamp). The interruption total is then not comparable to the source's own, and the table is never
+     * inferred complete.
+     */
+    protected _timingConflict = false
     protected _totalRecordingLength = 0
+    /**
+     * True when the reader took {@link _totalRecordingLength} from the source's own timing (e.g. the start time of
+     * its last data unit) rather than from the data length. Only then does its difference to the data length give
+     * the source's total interruption time.
+     */
+    protected _totalRecordingLengthKnown = false
 
     constructor (dataEncoding: TypedNumberArrayConstructor) {
         super(dataEncoding)
@@ -137,12 +162,12 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
 
     /**
      * Recording-time end of the span within which view positions can be trusted, or -1 when
-     * navigation is unrestricted (continuous recording, or a complete trusted interruption
-     * table). Beyond this point on a restricted recording, the recording-time→record mapping
-     * would silently ignore unseen gaps and place signals at the wrong time.
+     * navigation is unrestricted (continuous recording, or a complete trusted or inferred
+     * interruption table). Beyond this point on a restricted recording, the recording-time→record
+     * mapping would silently ignore unseen gaps and place signals at the wrong time.
      */
     protected _exploredRecordingEnd (): number {
-        if (!this._discontinuous || this._interruptionsComplete) {
+        if (!this._discontinuous || this._interruptionsComplete || this._interruptionsInferred) {
             return -1
         }
         if (!this._exploredUnitEnd) {
@@ -161,6 +186,7 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
     protected _extendExploredUnits (unitStart: number, unitEnd: number) {
         if (unitStart <= this._exploredUnitEnd && unitEnd > this._exploredUnitEnd) {
             this._exploredUnitEnd = unitEnd
+            this._inferInterruptionsComplete()
         }
     }
 
@@ -260,6 +286,50 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
         return { start: highestStart, end: lowestEnd }
     }
     /**
+     * Mark the interruption table complete when the interruptions within the explored span add up to the source's
+     * whole interruption time, or revoke the mark when a later decode contradicts it. Interruptions only add time, so
+     * once the explored ones use up the total, every data unit beyond the span follows the previous one without a
+     * gap. With a single interruption near the start, the first read past it lifts the exploration restriction.
+     *
+     * The total is the recording length less the data length, and is trusted only when the reader took the recording
+     * length from the source's own timing ({@link _totalRecordingLengthKnown}). A timing conflict breaks the premise
+     * that interruptions only add time, and a table whose interruptions exceed the total has placed or counted one
+     * wrongly; either prevents the inference and revokes one made earlier.
+     */
+    protected _inferInterruptionsComplete () {
+        if (!this._discontinuous || this._interruptionsComplete || !this._totalRecordingLengthKnown) {
+            return
+        }
+        const sourceTotal = this._totalRecordingLength - this._totalDataLength
+        // An interruption is keyed by the data position of the unit following it; it was seen in order only if that
+        // unit lies within the explored span.
+        const exploredDataEnd = this._exploredUnitEnd*this._dataUnitDuration
+        let exploredTotal = 0
+        let tableTotal = 0
+        for (const [position, duration] of this._interruptions) {
+            tableTotal += duration
+            if (position < exploredDataEnd) {
+                exploredTotal += duration
+            }
+        }
+        const inferred = !this._timingConflict
+                         && this._exploredUnitEnd > 0
+                         && tableTotal <= sourceTotal + INTERRUPTION_TOTAL_TOLERANCE
+                         && Math.abs(sourceTotal - exploredTotal) <= INTERRUPTION_TOTAL_TOLERANCE
+        if (inferred && !this._interruptionsInferred) {
+            Log.debug(
+                `Interruptions found by ${exploredDataEnd} s of data account for all ${sourceTotal} s of ` +
+                `interruptions in the source, lifting the exploration restriction.`,
+            SCOPE)
+        } else if (!inferred && this._interruptionsInferred) {
+            Log.warn(
+                `Interruptions in the source (${tableTotal} s found, ${sourceTotal} s in total) no longer agree with ` +
+                `the source's length; navigation is restricted to the explored part of the recording again.`,
+            SCOPE)
+        }
+        this._interruptionsInferred = inferred
+    }
+    /**
      * Convert recording time to cache time (i.e. time without interruptions).
      * @param time - Recording time.
      * @returns Matching cache time (without interruptions).
@@ -280,6 +350,23 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
             return time
         }
         return time - this._getInterruptionTimeBetween(0, time)
+    }
+    /**
+     * Record that a decode found a data unit starting before the end of the previous one. Only the first conflict is
+     * logged: every later read of the same source would report it again, since each decode compares its units against
+     * the interruption table that cannot account for the overlap.
+     * @param conflict - The conflict the decoder reported.
+     */
+    protected _setTimingConflict (conflict: SignalTimingConflict) {
+        if (!this._timingConflict) {
+            Log.warn(
+                `Data unit ${conflict.dataUnit} starts at ${conflict.actualStart} s, before the end of the previous ` +
+                `unit (${conflict.expectedStart} s): the source has overlapping or repeated time stamps, and data ` +
+                `after this point may be placed at the wrong time. Further conflicts are not reported.`,
+            SCOPE)
+        }
+        this._timingConflict = true
+        this._inferInterruptionsComplete()
     }
     /**
      * Convert a recording timestamp to the exclusive end index of the data units that cover the recording up to it.
@@ -384,6 +471,7 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
         }
         // We need to sort the interruptions to make sure keys appear in ascending order.
         this._interruptions = new Map([...this._interruptions.entries()].sort((a, b) => a[0] - b[0]))
+        this._inferInterruptionsComplete()
     }
 
     addNewLabels (...labels: AnnotationLabelTemplate[]) {
@@ -531,6 +619,7 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
         if (complete) {
             this._interruptionsComplete = true
         }
+        this._inferInterruptionsComplete()
     }
 
     setLabels (labels: AnnotationLabelTemplate[]) {

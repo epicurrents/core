@@ -1215,6 +1215,9 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
             if (sigData.events?.length) {
                 this.addNewEvents(...sigData.events)
             }
+            if (sigData.timingConflict) {
+                this._setTimingConflict(sigData.timingConflict)
+            }
             if (sigData.interruptions?.size) {
                 this.addNewInterruptions(sigData.interruptions)
                 if (unknownData) {

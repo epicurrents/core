@@ -590,6 +590,12 @@ export type SignalDecodeResult<S extends number[] | Float32Array = number[]> = {
     events?: AnnotationEventTemplate[]
     /** Possible interruptions in the decoded signals. */
     interruptions?: SignalInterruptionMap
+    /**
+     * The first data unit in the decoded part that starts before the end of the previous one, if any. A source with
+     * overlapping or repeated time stamps has one; the decoder reports it here rather than logging it, since every
+     * read of the source would find it again.
+     */
+    timingConflict?: SignalTimingConflict
 }
 /**
  * One output channel of a {@link SignalExportSelection}.
@@ -970,6 +976,17 @@ export interface SignalStudyImporter extends FileFormatImporter {
     readHeader: (source: ArrayBuffer, config?: ConfigReadHeader) => Promise<unknown | null>
 }
 
+/**
+ * A data unit that starts before the end of the previous one, as a decoder reports it.
+ */
+export type SignalTimingConflict = {
+    /** Start time the source gives the data unit, in recording seconds. */
+    actualStart: number
+    /** Index of the data unit in the source. */
+    dataUnit: number
+    /** Start time the data unit would have following the previous one, in recording seconds. */
+    expectedStart: number
+}
 export type SuccessReject = (reason: string) => void
 export type SuccessResolve = (response: SuccessResponse) => void
 export type SuccessResponse = boolean

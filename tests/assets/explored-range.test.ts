@@ -12,6 +12,7 @@
  * @license    Apache-2.0
  */
 
+import { Log } from 'scoped-event-log'
 import GenericSignalReader from '../../src/assets/reader/GenericSignalReader'
 
 class TestReader extends GenericSignalReader {
@@ -160,5 +161,110 @@ describe('Reported cache range', () => {
         const reader = buildCachedReader(10, [0, 10], [[5, 3], [15, 2]])
         // Cache time 10-20 holds the data after both gaps' starts: 10 + 3 and 20 + 3 + 2.
         expect(await reader._cachedRecordingRange()).toEqual([13, 25])
+    })
+})
+
+describe('Inferred complete interruption table', () => {
+    /**
+     * A reader of 50 s of data over a 60 s recording, so 10 s of interruptions in all. `known` says whether that
+     * total came from the source's own timing.
+     */
+    const buildInferringReader = (known = true) => {
+        const reader = buildReader()
+        const raw = reader as unknown as Record<string, unknown>
+        raw._totalRecordingLengthKnown = known
+        return reader as TestReader & { _setTimingConflict: (conflict: unknown) => void }
+    }
+    const conflict = { actualStart: 20, dataUnit: 21, expectedStart: 21 }
+    test('a single interruption at the start lifts the restriction once read past', () => {
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[0, 10]]))
+        expect(reader.exploredEnd).toBe(0)
+        reader.extend(0, 1)
+        expect(reader.exploredEnd).toBe(-1)
+    })
+    test('interruption time left unaccounted for keeps the restriction', () => {
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[5, 3]]))
+        reader.extend(0, 10)
+        expect(reader.exploredEnd).toBe(13)
+    })
+    test('the restriction lifts when the last interruption is read past', () => {
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[5, 3]]))
+        reader.extend(0, 10)
+        reader.addNewInterruptions(new Map([[15, 7]]))
+        reader.extend(10, 20)
+        expect(reader.exploredEnd).toBe(-1)
+    })
+    test('an interruption keyed at the explored end has not been read past', () => {
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[10, 10]]))
+        reader.extend(0, 10)
+        expect(reader.exploredEnd).toBe(10)
+        reader.extend(10, 11)
+        expect(reader.exploredEnd).toBe(-1)
+    })
+    test('an interruption beyond the explored span does not count', () => {
+        // A detached decode may record the time of every unseen interruption before it at its own start.
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[0, 3], [30, 7]]))
+        reader.extend(0, 10)
+        expect(reader.exploredEnd).toBe(13)
+    })
+    test('totals equal within rounding count as equal', () => {
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[0, 9.9999999]]))
+        reader.extend(0, 1)
+        expect(reader.exploredEnd).toBe(-1)
+    })
+    test('a total not read from the source is never inferred from', () => {
+        const reader = buildInferringReader(false)
+        reader.addNewInterruptions(new Map([[0, 10]]))
+        reader.extend(0, 10)
+        expect(reader.exploredEnd).toBe(20)
+    })
+    test('a continuous recording stays unrestricted', () => {
+        const reader = buildReader(false)
+        ;(reader as unknown as Record<string, unknown>)._totalRecordingLengthKnown = true
+        reader.extend(0, 10)
+        expect(reader.exploredEnd).toBe(-1)
+    })
+    test('a timing conflict prevents the inference', () => {
+        const reader = buildInferringReader()
+        reader._setTimingConflict(conflict)
+        reader.addNewInterruptions(new Map([[0, 10]]))
+        reader.extend(0, 1)
+        // One data unit after the ten-second interruption.
+        expect(reader.exploredEnd).toBe(11)
+    })
+    test('a timing conflict after the inference revokes it', () => {
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[0, 10]]))
+        reader.extend(0, 30)
+        reader._setTimingConflict(conflict)
+        expect(reader.exploredEnd).toBe(40)
+    })
+    test('interruptions beyond the total revoke the inference', () => {
+        const reader = buildInferringReader()
+        reader.addNewInterruptions(new Map([[0, 10]]))
+        reader.extend(0, 30)
+        expect(reader.exploredEnd).toBe(-1)
+        reader.addNewInterruptions(new Map([[35, 2]]))
+        expect(reader.exploredEnd).toBe(40)
+    })
+    test('a trusted complete table is not revoked by the inference', () => {
+        const reader = buildInferringReader()
+        reader.setInterruptions(new Map([[0, 10]]), true)
+        reader.addNewInterruptions(new Map([[35, 2]]))
+        expect(reader.exploredEnd).toBe(-1)
+    })
+    test('a timing conflict is logged once however often it is found', () => {
+        const reader = buildInferringReader()
+        const warn = vi.spyOn(Log, 'warn')
+        reader._setTimingConflict(conflict)
+        reader._setTimingConflict({ ...conflict, dataUnit: 30 })
+        expect(warn).toHaveBeenCalledOnce()
+        warn.mockRestore()
     })
 })
