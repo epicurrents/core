@@ -199,6 +199,67 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
         return { start: rangeStart, end: rangeEnd }
     }
     /**
+     * The updated range of the cache in cache time (gap-exclusive seconds), relative to the start of the cache's own
+     * range: the largest start and the lowest end over the signals. {@link getSignalUpdatedRange} is the same range
+     * in recording time. A caller that offsets the range by the cache range's start, as a slid rolling window needs,
+     * must offset this one and convert the sum, since a range already in recording time would gain its gaps twice.
+     * @returns Range in seconds, or NUMERIC_ERROR_VALUE in both fields if no signal has an updated range.
+     */
+    protected async _getSignalUpdatedCacheRange () {
+        if (!this._cache) {
+            return { start: NUMERIC_ERROR_VALUE, end: NUMERIC_ERROR_VALUE }
+        }
+        const ranges = this._cache.outputSignalUpdatedRanges
+        const srs = this._cache.outputSignalSamplingRates
+        let highestStart = NUMERIC_ERROR_VALUE
+        let lowestEnd = NUMERIC_ERROR_VALUE
+        // Signals whose mutex fields are still at the empty sentinel. Before the first cache load
+        // that is every one of them — the startup/resize race the summary below describes — so
+        // reporting them individually would fire two lines per channel on every open. Only a
+        // *mixed* result is worth a warning: the aggregates are then computed from the initialised
+        // channels alone and over-report the coverage the uninitialised ones actually have.
+        const uninitialised: number[] = []
+        for (let i=0; i<ranges.length; i++) {
+            const sr = await srs[i]
+            if (!sr) {
+                // Empty or missing channel, skip
+                continue
+            }
+            const range = await ranges[i]
+            if (!range) {
+                Log.error(`Montage signal mutex did not report a valid updated range for signal at index ${i}.`, SCOPE)
+                return { start: NUMERIC_ERROR_VALUE, end: NUMERIC_ERROR_VALUE }
+            }
+            const tStart = range.start/sr
+            const tEnd = range.end/sr
+            if (range.start !== IOMutex.EMPTY_FIELD) {
+                highestStart = (highestStart === NUMERIC_ERROR_VALUE || tStart > highestStart) ? tStart : highestStart
+            } else {
+                uninitialised.push(i)
+            }
+            if (range.end !== IOMutex.EMPTY_FIELD) {
+                lowestEnd = (lowestEnd === NUMERIC_ERROR_VALUE || tEnd < lowestEnd) ? tEnd : lowestEnd
+            } else if (!uninitialised.includes(i)) {
+                uninitialised.push(i)
+            }
+        }
+        if (uninitialised.length && (highestStart !== NUMERIC_ERROR_VALUE || lowestEnd !== NUMERIC_ERROR_VALUE)) {
+            Log.warn(
+                `Signals #${uninitialised.join(', #')} have no updated position set while others do; ` +
+                `the reported range covers only the initialised signals.`,
+                SCOPE
+            )
+        }
+        if (highestStart === NUMERIC_ERROR_VALUE && lowestEnd === NUMERIC_ERROR_VALUE) {
+            // No channel has an initialised range yet. This is a legitimate query result during the
+            // startup/resize race — a read can reach the worker before the cache load has populated
+            // the mutex — so it is a transient state, not an error; the caller decides how to react.
+            Log.debug(`No updated signal ranges yet, cache has no initialised signals.`, SCOPE)
+            return { start: NUMERIC_ERROR_VALUE, end: NUMERIC_ERROR_VALUE }
+        }
+        return { start: highestStart, end: lowestEnd }
+    }
+    /**
      * Convert recording time to cache time (i.e. time without interruptions).
      * @param time - Recording time.
      * @returns Matching cache time (without interruptions).
@@ -427,60 +488,11 @@ export default abstract class GenericSignalProcessor extends GenericDataProcesso
      * @returns Range as { start: number, end: number } measured in seconds or NUMERIC_ERROR_VALUE if an error occurred.
      */
     async getSignalUpdatedRange () {
-        if (!this._cache) {
-            return { start: NUMERIC_ERROR_VALUE, end: NUMERIC_ERROR_VALUE }
-        }
-        const ranges = this._cache.outputSignalUpdatedRanges
-        const srs = this._cache.outputSignalSamplingRates
-        let highestStart = NUMERIC_ERROR_VALUE
-        let lowestEnd = NUMERIC_ERROR_VALUE
-        // Signals whose mutex fields are still at the empty sentinel. Before the first cache load
-        // that is every one of them — the startup/resize race the summary below describes — so
-        // reporting them individually would fire two lines per channel on every open. Only a
-        // *mixed* result is worth a warning: the aggregates are then computed from the initialised
-        // channels alone and over-report the coverage the uninitialised ones actually have.
-        const uninitialised: number[] = []
-        for (let i=0; i<ranges.length; i++) {
-            const sr = await srs[i]
-            if (!sr) {
-                // Empty or missing channel, skip
-                continue
-            }
-            const range = await ranges[i]
-            if (!range) {
-                Log.error(`Montage signal mutex did not report a valid updated range for signal at index ${i}.`, SCOPE)
-                return { start: NUMERIC_ERROR_VALUE, end: NUMERIC_ERROR_VALUE }
-            }
-            const tStart = range.start/sr
-            const tEnd = range.end/sr
-            if (range.start !== IOMutex.EMPTY_FIELD) {
-                highestStart = (highestStart === NUMERIC_ERROR_VALUE || tStart > highestStart) ? tStart : highestStart
-            } else {
-                uninitialised.push(i)
-            }
-            if (range.end !== IOMutex.EMPTY_FIELD) {
-                lowestEnd = (lowestEnd === NUMERIC_ERROR_VALUE || tEnd < lowestEnd) ? tEnd : lowestEnd
-            } else if (!uninitialised.includes(i)) {
-                uninitialised.push(i)
-            }
-        }
-        if (uninitialised.length && (highestStart !== NUMERIC_ERROR_VALUE || lowestEnd !== NUMERIC_ERROR_VALUE)) {
-            Log.warn(
-                `Signals #${uninitialised.join(', #')} have no updated position set while others do; ` +
-                `the reported range covers only the initialised signals.`,
-                SCOPE
-            )
-        }
-        if (highestStart === NUMERIC_ERROR_VALUE && lowestEnd === NUMERIC_ERROR_VALUE) {
-            // No channel has an initialised range yet. This is a legitimate query result during the
-            // startup/resize race — a read can reach the worker before the cache load has populated
-            // the mutex — so it is a transient state, not an error; the caller decides how to react.
-            Log.debug(`No updated signal ranges yet, cache has no initialised signals.`, SCOPE)
-            return { start: NUMERIC_ERROR_VALUE, end: NUMERIC_ERROR_VALUE }
-        }
+        const updated = await this._getSignalUpdatedCacheRange()
+        // The conversion passes NUMERIC_ERROR_VALUE through.
         return {
-            start: this._cacheTimeToRecordingTime(highestStart),
-            end: this._cacheTimeToRecordingTime(lowestEnd),
+            start: this._cacheTimeToRecordingTime(updated.start),
+            end: this._cacheTimeToRecordingTime(updated.end),
         }
     }
 

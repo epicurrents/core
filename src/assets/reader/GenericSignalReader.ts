@@ -464,12 +464,12 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
     }
 
     /**
-     * The range the cache holds, in recording time. `getSignalUpdatedRange()` returns positions
-     * within the cache buffer; when the rolling cache has slid past time 0 the absolute range is
-     * offset by the cache range's start, which is 0 on the full-cache path.
+     * The range the cache holds, in recording time. The updated range is read in cache time relative to the cache's
+     * own range and offset by that range's start, which is 0 on the full-cache path, before the one conversion to
+     * recording time. Offsetting or converting a range already in recording time would add its gaps a second time.
      */
     protected async _cachedRecordingRange (): Promise<[number, number]> {
-        const updated = await this.getSignalUpdatedRange()
+        const updated = await this._getSignalUpdatedCacheRange()
         const cacheRange = await this._getSignalCacheRange()
         // Progress reports in recording time — see `_cacheRangeToRecordingRange` for why.
         return this._cacheRangeToRecordingRange(cacheRange.start + updated.start, cacheRange.start + updated.end)
@@ -747,11 +747,6 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         // updates to decide when to render; without this dispatch the renderer would never
         // know the rolling cache has fresh samples and would show blank channels even though
         // the SAB-backed mutex holds the data.
-        //
-        // `getSignalUpdatedRange()` returns positions *within the cache buffer* (in seconds);
-        // when the rolling cache has slid past time 0, the absolute recording-time range is
-        // offset by `cacheRange.start`. For the full-cache path `cacheRange.start === 0` so
-        // adding it is harmless.
         const [progressStart, progressEnd] = await this._cachedRecordingRange()
         if (this._updateCallback) {
             this._updateCallback({

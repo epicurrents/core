@@ -134,3 +134,31 @@ describe('Whole-recording cache start', () => {
         expect(reads.mock.calls[0][0]).toBe(25)
     })
 })
+
+describe('Reported cache range', () => {
+    /** A reader whose cache holds the given cache-time span, relative to a cache range starting at `rangeStart`. */
+    const buildCachedReader = (rangeStart: number, updated: [number, number], gaps: [number, number][]) => {
+        const reader = buildReader()
+        reader.addNewInterruptions(new Map(gaps))
+        const samplingRate = 10
+        const raw = reader as unknown as Record<string, unknown>
+        raw._fallbackCache = {
+            outputRangeStart: Promise.resolve(rangeStart),
+            outputRangeEnd: Promise.resolve(rangeStart + 30),
+            outputSignalSamplingRates: [Promise.resolve(samplingRate)],
+            outputSignalUpdatedRanges: [
+                Promise.resolve({ start: updated[0]*samplingRate, end: updated[1]*samplingRate }),
+            ],
+        }
+        return reader as unknown as { _cachedRecordingRange: () => Promise<[number, number]> }
+    }
+    test('the gaps within the cached span are added once', async () => {
+        const reader = buildCachedReader(0, [0, 10], [[5, 3]])
+        expect(await reader._cachedRecordingRange()).toEqual([0, 13])
+    })
+    test('a slid window adds its offset in cache time and converts the sum', async () => {
+        const reader = buildCachedReader(10, [0, 10], [[5, 3], [15, 2]])
+        // Cache time 10-20 holds the data after both gaps' starts: 10 + 3 and 20 + 3 + 2.
+        expect(await reader._cachedRecordingRange()).toEqual([13, 25])
+    })
+})

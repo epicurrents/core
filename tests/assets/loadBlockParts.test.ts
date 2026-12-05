@@ -59,7 +59,7 @@ class PartReader extends GenericSignalReader {
         return { start: 0, end: 0 }
     }
 
-    async getSignalUpdatedRange () {
+    protected async _getSignalUpdatedCacheRange () {
         return { start: 0, end: this.covered }
     }
 
