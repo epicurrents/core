@@ -25,6 +25,7 @@ import {
     shouldDisplayChannel,
     shouldFilterSignal,
     trendCoveredEnd,
+    trendCoveredStart,
     trendEpochCount,
     trendEpochRange,
 } from '../../src/util/signal'
@@ -1937,6 +1938,16 @@ describe('Signal utilities', () => {
                 expect(trendEpochRange([0, total], total, length, length)).toEqual([0, legacyCount(total, length)])
                 expect(trendCoveredEnd(total, length, length)).toBe(Math.floor(total / length) * length)
             }
+        })
+
+        test('a range from the covered start computes the first epoch starting in the signal', () => {
+            expect(trendCoveredStart(0, 10, 10)).toBe(0)
+            expect(trendCoveredStart(20, 10, 10)).toBe(20)
+            expect(trendCoveredStart(25, 10, 10)).toBe(30)
+            // Overlapping 3 s epochs every 0.5 s: the first starting at or after 20 s is epoch 40.
+            expect(trendCoveredStart(20, 3, 0.5)).toBe(22.5)
+            expect(trendEpochRange([trendCoveredStart(20, 3, 0.5), 60], 60, 3, 0.5)[0]).toBe(40)
+            expect(trendEpochRange([trendCoveredStart(25, 10, 10), 60], 60, 10, 10)[0]).toBe(3)
         })
 
         test('overlapping epochs start a step apart and end within a step of the recording end', () => {

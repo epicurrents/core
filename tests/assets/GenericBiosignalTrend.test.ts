@@ -246,6 +246,44 @@ describe('GenericBiosignalTrend', () => {
             expect(mockService.computeTrend).toHaveBeenNthCalledWith(2, 'aeeg-test', [30, 60])
             expect(trend.computedUpToSec).toBe(60)
         })
+
+        it('should keep the results of other ranges when computing a range', async () => {
+            const trend = new GenericBiosignalTrend(
+                'aeeg-test', 'aEEG', baseDerivation, mockService as any, { samplingRate: 0.133, epochLength: 15 }
+            )
+            const later = trend.computeTrend([60, 90])
+            mockService._props.deliver([7, 8], 5, 6)
+            await later
+            const earlier = trend.computeTrend([0, 30])
+            mockService._props.deliver([1, 2], 0, 6)
+            await earlier
+            expect(trend.signal[0]).toBe(1)
+            expect(trend.signal[10]).toBe(7)
+        })
+
+        it('should record ranges computed out of order and report the gap between them', async () => {
+            const trend = new GenericBiosignalTrend(
+                'aeeg-test', 'aEEG', baseDerivation, mockService as any, { samplingRate: 0.133, epochLength: 15 }
+            )
+            await trend.computeTrend([600, 900])
+            await trend.computeTrend([0, 120])
+            expect(trend.computedRanges).toEqual([[0, 120], [600, 900]])
+            expect(trend.computedUpToSec).toBe(120)
+            expect(trend.uncomputedWithin([0, 900])).toEqual([120, 600])
+            expect(trend.uncomputedWithin([300, 1000])).toEqual([300, 600])
+            expect(trend.uncomputedWithin([600, 900])).toBeNull()
+            await trend.computeTrend([120, 600])
+            expect(trend.computedRanges).toEqual([[0, 900]])
+            expect(trend.uncomputedWithin([0, 1000])).toEqual([900, 1000])
+        })
+
+        it('should report no computed range from the start until one is computed', async () => {
+            const trend = new GenericBiosignalTrend(
+                'aeeg-test', 'aEEG', baseDerivation, mockService as any, { samplingRate: 0.133, epochLength: 15 }
+            )
+            await trend.computeTrend([600, 900])
+            expect(trend.computedUpToSec).toBe(0)
+        })
     })
 
     describe('cancelTrendComputation', () => {

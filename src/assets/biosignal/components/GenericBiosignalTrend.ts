@@ -23,9 +23,12 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
     /** For pdBSI trends: integration band `[hp, lp]` in Hz. */
     protected _band: [number, number] | undefined = undefined
     protected _cancelTrend: (() => void) | null = null
-    /** End of the last successfully computed range in seconds from recording start.
-     *  Set to Number.MAX_SAFE_INTEGER after a full-recording (no-range) run. */
-    protected _computedUpToSec = 0
+    /**
+     * The ranges computed so far, sorted and with touching ranges merged, in the epoch-end terms a computation range
+     * is given in: a range `[a, b]` holds every epoch ending after `a` and at or before `b`. A full-recording
+     * (no-range) run records `[0, Number.MAX_SAFE_INTEGER]`.
+     */
+    protected _computedRanges = [] as [number, number][]
     /** Incremented on every new computeTrend call so stale callbacks from a
      *  cancelled computation are silently discarded. */
     protected _computeVersion = 0
@@ -75,8 +78,12 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
         }
     }
 
+    get computedRanges () {
+        return this._computedRanges.map(r => [...r])
+    }
     get computedUpToSec () {
-        return this._computedUpToSec
+        const first = this._computedRanges[0]
+        return first && first[0] <= 0 ? first[1] : 0
     }
     get derivation () {
         return this._derivation
@@ -101,6 +108,29 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
     }
     get signal () {
         return this._signal
+    }
+
+    /**
+     * Record `[start, end]` as computed, merging it with the ranges it overlaps or touches.
+     * @param start - Start of the range in seconds, in epoch-end terms.
+     * @param end - End of the range in seconds.
+     */
+    protected _addComputedRange (start: number, end: number) {
+        if (!(end > start)) {
+            return
+        }
+        const merged = [] as [number, number][]
+        let range: [number, number] = [start, end]
+        for (const computed of this._computedRanges) {
+            if (computed[1] < range[0] || computed[0] > range[1]) {
+                merged.push(computed)
+            } else {
+                range = [Math.min(range[0], computed[0]), Math.max(range[1], computed[1])]
+            }
+        }
+        merged.push(range)
+        merged.sort((a, b) => a[0] - b[0])
+        this._computedRanges = merged
     }
 
     /**
@@ -146,9 +176,11 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
      * {@link signal} at its absolute epoch-index position and emitted as a `'trend-epoch'`
      * event. When all epochs are done a `'trend-complete'` event is emitted.
      *
-     * Calling with a `range` that starts at `computedUpToSec` extends an existing partial
-     * result without clearing the signal buffer. Calling with no range (or range starting
-     * at 0) resets the buffer and recomputes from the beginning.
+     * Calling with a `range` computes the epochs ending within it and keeps every other result,
+     * so ranges can be computed in any order and a range skipped earlier can be filled in later;
+     * {@link uncomputedWithin} tells what is left. Calling with no range resets the buffer and
+     * recomputes from the beginning. A computation that stops short, at signal not readable yet,
+     * records the part it reached.
      *
      * Concurrent calls are silently dropped — the running computation must finish (or be
      * cancelled) before the next one starts.
@@ -167,11 +199,10 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
         }
         this._computing = true
         const version = ++this._computeVersion
-        const isExtension = !!(range && range[0] > 0)
-        if (!isExtension) {
+        if (!range) {
             // Full recompute: clear any stale data from a previous run.
             this._signal.length = 0
-            this._computedUpToSec = 0
+            this._computedRanges = []
         }
         const compute = this._service.computeTrend(this._name, range)
         // Store cancel function locally so the finally block can check identity —
@@ -201,9 +232,11 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
             const stoppedAt = await compute.result
             if (version === this._computeVersion) {
                 // A computation that stopped short at signal not yet readable reports where; the rest is computed by
-                // the next call, which starts from here.
-                this._computedUpToSec = stoppedAt ?? range?.[1] ?? Number.MAX_SAFE_INTEGER
-                Log.debug(`Trend '${this._name}' computation complete (up to ${this._computedUpToSec}s).`, SCOPE)
+                // a later call.
+                const start = range?.[0] ?? 0
+                const reached = stoppedAt ?? range?.[1] ?? Number.MAX_SAFE_INTEGER
+                this._addComputedRange(start, reached)
+                Log.debug(`Trend '${this._name}' computation complete (${start}s to ${reached}s).`, SCOPE)
                 outcome = 'trend-complete'
             }
         } catch (error: unknown) {
@@ -239,5 +272,23 @@ export default class GenericBiosignalTrend extends GenericAsset implements Biosi
         this._signal.push(...signal)
         Log.debug(`Trend '${this._name}' loaded ${signal.length} signal values externally.`, SCOPE)
         this.dispatchEvent('trend-complete')
+    }
+
+    uncomputedWithin (range: number[]) {
+        let start = range[0]
+        for (const computed of this._computedRanges) {
+            if (computed[1] <= start) {
+                continue
+            }
+            if (computed[0] > start) {
+                break
+            }
+            start = computed[1]
+        }
+        if (!(start < range[1])) {
+            return null
+        }
+        const next = this._computedRanges.find(computed => computed[0] > start)
+        return [start, next ? Math.min(next[0], range[1]) : range[1]]
     }
 }

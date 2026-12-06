@@ -702,6 +702,36 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     }
 
     /**
+     * Record the run of samples a channel keeps after its window moved, as `[start, end)` sample positions from the
+     * new window start. A run left with no samples is recorded empty and the whole buffer is zeroed; otherwise the
+     * buffer before the kept run is zeroed, so neither the fields nor the buffer present samples of the previous window
+     * as this one's.
+     * Runs inside the caller's write lock and window-epoch bracket.
+     * @param index - Index of the channel.
+     * @param signalData - The channel's sample buffer.
+     * @param start - Start of the kept run.
+     * @param end - End of the kept run (excluded).
+     */
+    protected _setPreservedRun (
+        index: number,
+        signalData: Float32Array | Int32Array | Uint32Array,
+        start: number,
+        end: number,
+    ) {
+        if (!(end > start)) {
+            this._setOutputDataFieldValue(index, BiosignalMutex.SIGNAL_UPDATED_START_NAME, BiosignalMutex.EMPTY_FIELD)
+            this._setOutputDataFieldValue(index, BiosignalMutex.SIGNAL_UPDATED_END_NAME, BiosignalMutex.EMPTY_FIELD)
+            signalData.fill(0)
+            return
+        }
+        if (start > 0) {
+            signalData.fill(0, 0, start)
+        }
+        this._setOutputDataFieldValue(index, BiosignalMutex.SIGNAL_UPDATED_START_NAME, start)
+        this._setOutputDataFieldValue(index, BiosignalMutex.SIGNAL_UPDATED_END_NAME, end)
+    }
+
+    /**
      * Get the sampling rate for a buffered signal.
      * @param index - Index of the signal in signalViews.
      * @param scope - Optional scope of the signals (INPUT or OUTPUT - default OUTPUT).
@@ -970,6 +1000,21 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         return sigs
     }
 
+    /**
+     * Lock-free synchronous read of where each input channel's updated range starts, as a sample index from the window
+     * start; 0 for a channel with nothing written. The samples {@link inputSignalsSync} returns before this index are
+     * not this window's data: they are what the buffer held before the window's run reached them. Like that method,
+     * for epoch-validated read sections only.
+     */
+    inputSignalUpdatedStartsSync (): number[] | null {
+        if (!this._inputDataViews.length) {
+            return null
+        }
+        return this._inputDataViews.map((view) => {
+            return Math.max(0, (view as unknown as Float32Array)[BiosignalMutex.SIGNAL_UPDATED_START_POS])
+        })
+    }
+
     async insertSignals (signalPart: SignalCachePart) {
         if (!this._outputData) {
             return
@@ -1149,7 +1194,9 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
                         if (!dataView) {
                             continue
                         }
-                        //const updatedStart = this._outputData.arrays[i].view[BiosignalMutex.SIGNAL_UPDATED_START_POS]
+                        // The run of written samples need not start at the window start: a reader may write a part
+                        // ahead of the window start first and grow the run back from it. An empty field is negative.
+                        const updatedStart = Math.max(0, dataView[BiosignalMutex.SIGNAL_UPDATED_START_POS])
                         const updatedEnd = dataView[BiosignalMutex.SIGNAL_UPDATED_END_POS]
                         const samplingRate = dataView[BiosignalMutex.SIGNAL_SAMPLING_RATE_POS]
                         // Retrieve a reference to signal data so we can adjust the buffered data to the new range.
@@ -1189,8 +1236,9 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
                             if (trailingZeros > 0) {
                                 signalData.set(new Float32Array(trailingZeros).fill(0), preservedLen)
                             }
-                            this._setOutputDataFieldValue(i, BiosignalMutex.SIGNAL_UPDATED_START_NAME, 0)
-                            this._setOutputDataFieldValue(i, BiosignalMutex.SIGNAL_UPDATED_END_NAME, preservedLen)
+                            // The run keeps its own start, less the shift; samples before it are no data of the window.
+                            const preservedStart = Math.max(updatedStart - shiftBy, 0)
+                            this._setPreservedRun(i, signalData, preservedStart, preservedLen)
                         } else if (rangeEnd < oldEnd) {
                             // Backward slide: range moves earlier, samples shift up (towards higher
                             // indices). Old `updatedEnd` is the END POSITION of valid data in the old
@@ -1207,10 +1255,8 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
                             if (shiftBy > 0) {
                                 signalData.set(new Float32Array(shiftBy).fill(0), 0)
                             }
-                            this._setOutputDataFieldValue(i, BiosignalMutex.SIGNAL_UPDATED_START_NAME, shiftBy)
-                            this._setOutputDataFieldValue(
-                                i, BiosignalMutex.SIGNAL_UPDATED_END_NAME, shiftBy + preservedLen
-                            )
+                            const preservedStart = Math.min(shiftBy + updatedStart, signalData.length)
+                            this._setPreservedRun(i, signalData, preservedStart, shiftBy + preservedLen)
                         } else {
                             // Signals have not been set up yet
                             this._setOutputDataFieldValue(

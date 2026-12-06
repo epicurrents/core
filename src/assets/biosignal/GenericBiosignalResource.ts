@@ -1011,6 +1011,10 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     }
 
     async getAllRawSignals (range: number[], config?: ConfigChannelFilter): Promise<SignalCacheResponse | null> {
+        if (config?.direct) {
+            // Answered in data time from the source, which the channel arrays here can stand in for neither.
+            return this._service?.getSignals(range, config) || nullPromise
+        }
         // First check if we have the requested signals cached.
         const responseSigs = [] as SignalPart[]
         let allCached = true

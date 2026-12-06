@@ -499,6 +499,12 @@ export default class TrendProcessor {
         if (dataEnd > cacheEnd + sampleTime && cacheEnd < this._totalDataLength - sampleTime) {
             return EPOCH_UNAVAILABLE
         }
+        // Likewise an epoch starting before the samples the window holds: before the window, or before the run of
+        // signal the reader has written into it, where the buffer holds no data of this window. Read there, the epoch
+        // would be computed from nothing or from stale samples and posted as though it were valid.
+        if (dataStart < cacheStart + this._firstSampleTime(mutexCache) - sampleTime) {
+            return EPOCH_UNAVAILABLE
+        }
         if (trendProps.derivation.type === 'pdbsi') {
             const result = await this._computePdbsiEpoch(
                 name, trendProps, allSignals, cacheStart, cacheEnd, dataStart, dataEnd
@@ -654,6 +660,27 @@ export default class TrendProcessor {
             priorGapTotal += duration
         }
         return false
+    }
+
+    /**
+     * Seconds from the window start to the first sample of the window's data, the latest over the input channels; 0
+     * without a mutex, where the cache holds its data from its start. Read inside the epoch-validated section, like
+     * the signals it qualifies.
+     * @param mutex - The input mutex, or null on the plain-cache path.
+     */
+    protected _firstSampleTime (mutex: BiosignalMutex | null) {
+        const firsts = mutex?.inputSignalUpdatedStartsSync()
+        if (!firsts) {
+            return 0
+        }
+        let latest = 0
+        for (let i=0; i<firsts.length; i++) {
+            const samplingRate = this._inputChannelSamplingRates[i]
+            if (samplingRate) {
+                latest = Math.max(latest, firsts[i]/samplingRate)
+            }
+        }
+        return latest
     }
 
     /**

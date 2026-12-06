@@ -1948,7 +1948,13 @@ export interface BiosignalTrend extends BaseAsset {
     label: string
     /** Sampling rate of this trend in Hz. */
     samplingRate: number
-    /** How far into the recording (in seconds) has been computed so far. */
+    /**
+     * The ranges computed so far, sorted and merged, in the epoch-end terms `computeTrend` takes a range in: `[a, b]`
+     * holds every epoch ending after `a` and at or before `b`. A range need not start at 0, since the signal to
+     * compute from need not be available from the start.
+     */
+    computedRanges: number[][]
+    /** End in seconds of the computed range starting at the recording start, or 0 when no such range exists. */
     computedUpToSec: number
     /**
      * For spectrogram trends: number of frequency bins per epoch.
@@ -1979,6 +1985,12 @@ export interface BiosignalTrend extends BaseAsset {
      * @param epochStep - Seconds between epoch starts; defaults to `epochLength`.
      */
     loadSignal (signal: number[], epochLength: number, epochStep?: number): void
+    /**
+     * The first range within `range` that has not been computed, in the epoch-end terms of {@link computedRanges}, or
+     * null when all of it has.
+     * @param range - Range to look in, `[start, end]` in seconds.
+     */
+    uncomputedWithin (range: number[]): number[] | null
 }
 /** Definition of a biosignal trend derivation. */
 export type BiosignalTrendDerivation = {

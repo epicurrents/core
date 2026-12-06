@@ -66,6 +66,7 @@ import {
     shouldDisplayChannel,
     shouldFilterSignal,
     trendCoveredEnd,
+    trendCoveredStart,
     trendEpochCount,
     trendEpochRange,
 } from './signal'
@@ -177,6 +178,7 @@ export {
     timePartsToShortString,
     toPlainData,
     trendCoveredEnd,
+    trendCoveredStart,
     trendEpochCount,
     trendEpochRange,
     validateCommissionProps,

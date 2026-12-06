@@ -1,6 +1,6 @@
 /**
- * Unit tests for TrendProcessor: how far a computation runs when the signal it covers is only partly cached, and what
- * the spectrogram makes of an offset signal.
+ * Unit tests for TrendProcessor: how far a computation runs when the signal it covers is only partly cached, at either
+ * end, and what the spectrogram makes of an offset signal.
  * @package    epicurrents/core
  * @copyright  2026 Sampsa Lohi
  * @license    Apache-2.0
@@ -19,27 +19,27 @@ const EPOCH = 10
 
 type Message = { action: string, computedUpTo?: number, epoch?: { epochIndex: number }, name: string }
 
-/** A plain cache holding the first `cachedSec` seconds of two channels of a 60-second recording. */
-const cacheUpTo = (cachedSec: number) => {
+/** A plain cache holding seconds `fromSec` to `cachedSec` of two channels of a 60-second recording. */
+const cacheUpTo = (cachedSec: number, fromSec = 0) => {
     const channel = (phase: number) => Float32Array.from(
-        { length: cachedSec*SAMPLING_RATE },
+        { length: (cachedSec - fromSec)*SAMPLING_RATE },
         (_v, i) => 50e-6*Math.sin(2*Math.PI*10*i/SAMPLING_RATE + phase),
     )
     const signals = [{ data: channel(0) }, { data: channel(1) }]
     return {
         asCachePart: () => ({ signals }),
         outputRangeEnd: cachedSec,
-        outputRangeStart: 0,
+        outputRangeStart: fromSec,
     } as unknown as SignalDataCache
 }
 
-const setup = (cachedSec: number) => {
+const setup = (cachedSec: number, fromSec = 0) => {
     const messages: Message[] = []
     const processor = new TrendProcessor(
         { trends: { amplitude: {} } } as unknown as CommonBiosignalSettings,
         (message) => messages.push(message as Message),
     )
-    processor.setupWithCache(cacheUpTo(cachedSec), DURATION, DURATION)
+    processor.setupWithCache(cacheUpTo(cachedSec, fromSec), DURATION, DURATION)
     processor.setupTrend('aeeg', {
         derivation: { referenceChannels: [1], sourceChannels: [0], type: 'amplitude' },
         downsamplingMethod: 'average',
@@ -67,6 +67,31 @@ describe('TrendProcessor', () => {
         const complete = messages.find(m => m.action === 'trend-complete')
         expect(complete).toBeDefined()
         expect(complete?.computedUpTo).toBeUndefined()
+    })
+
+    it('stops at an epoch before the cached signal rather than passing over it as a gap', async () => {
+        const { messages, processor } = setup(DURATION, 20)
+        await processor.computeTrend('aeeg', [0, DURATION])
+        expect(messages.filter(m => m.action === 'trend-epoch')).toEqual([])
+        expect(messages.find(m => m.action === 'trend-complete')?.computedUpTo).toBe(0)
+    })
+
+    it('computes the epochs within a cache that starts past the recording start', async () => {
+        const { messages, processor } = setup(DURATION, 20)
+        await processor.computeTrend('aeeg', [20, DURATION])
+        const epochs = messages.filter(m => m.action === 'trend-epoch').map(m => m.epoch!.epochIndex)
+        expect(epochs).toEqual([2, 3, 4, 5])
+    })
+
+    it('places the first sample of the window data at the latest start over the channels', () => {
+        const { processor } = setup(DURATION)
+        const raw = processor as unknown as {
+            _firstSampleTime: (mutex: unknown) => number
+            _inputChannelSamplingRates: number[]
+        }
+        raw._inputChannelSamplingRates = [100, 200]
+        expect(raw._firstSampleTime({ inputSignalUpdatedStartsSync: () => [150, 500] })).toBe(2.5)
+        expect(raw._firstSampleTime(null)).toBe(0)
     })
 })
 

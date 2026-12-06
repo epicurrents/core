@@ -3,8 +3,10 @@
  *
  * `_loadBlock` reads a block `dataBlockChunkDuration` seconds at a time and announces each part
  * before reading the next, so a viewer can draw the view as soon as the part holding it is in
- * instead of after the whole block. The reader under test has a canned read and a recording cache,
- * so the tests exercise the part boundaries and the order of reads and reports, not the decoding.
+ * instead of after the whole block. Every part extends the one run the cache holds, so an empty
+ * cache starts at the seed and the run grows forward and then backward from it. The reader under
+ * test has a canned read and a recording cache, so the tests exercise the part boundaries and the
+ * order of reads and reports, not the decoding.
  *
  * @package    epicurrents/core
  * @copyright  2026 Sampsa Lohi
@@ -24,7 +26,8 @@ class PartReader extends GenericSignalReader {
     /** Abort controller fired after this many reads, if set. */
     abortAfter: { reads: number, controller: AbortController } | null = null
     reads = 0
-    covered = 0
+    /** The run the cache holds, as the mutex reports it: the span of every part written. */
+    run: [number, number] | null = null
 
     constructor () {
         super(Float32Array)
@@ -60,7 +63,7 @@ class PartReader extends GenericSignalReader {
     }
 
     protected async _getSignalUpdatedCacheRange () {
-        return { start: 0, end: this.covered }
+        return this.run ? { start: this.run[0], end: this.run[1] } : { start: 0, end: 0 }
     }
 
     getEvents () {
@@ -87,15 +90,19 @@ const readerWithBlock = (start: number, end: number, unit = 1) => {
     raw._totalRecordingLength = end
     raw._fallbackCache = {
         insertSignals: async (part: SignalCachePart) => {
-            reader.covered = Math.max(reader.covered, part.end)
+            reader.run = reader.run
+                         ? [Math.min(reader.run[0], part.start), Math.max(reader.run[1], part.end)]
+                         : [part.start, part.end]
         },
     }
     reader.setUpdateCallback(update => {
         const range = (update as { range: number[] }).range
         reader.log.push(`report ${range[0]}-${range[1]}`)
     })
-    const load = (signal?: AbortSignal) =>
-        (reader as unknown as { _loadBlock: (i: number, s?: AbortSignal) => Promise<boolean> })._loadBlock(0, signal)
+    const load = (signal?: AbortSignal, seed?: number[]) =>
+        (reader as unknown as {
+            _loadBlock: (i: number, s?: AbortSignal, seed?: number[]) => Promise<boolean>
+        })._loadBlock(0, signal, seed)
     return { reader, block: blocks[0], load }
 }
 
@@ -166,5 +173,57 @@ describe('reading a rolling-cache block in parts', () => {
         expect(await load(controller.signal)).toBe(false)
         expect(reader.reads).toBe(2)
         expect(block.loaded).toBe(false)
+    })
+
+    it('starts an empty cache at the seed, grows forward to the block end and then back to its start', async () => {
+        const { reader, block, load } = readerWithBlock(0, 1200)
+        expect(await load(undefined, [610, 640])).toBe(true)
+        expect(reader.log.filter(l => l.startsWith('read'))).toEqual([
+            'read 610-640', 'read 640-940', 'read 940-1200', 'read 310-610', 'read 10-310', 'read 0-10',
+        ])
+        expect(block.loaded).toBe(true)
+    })
+
+    it('rounds the seed out to whole data units', async () => {
+        const { reader, load } = readerWithBlock(0, 900, 30)
+        await load(undefined, [100, 110])
+        expect(reader.log.filter(l => l.startsWith('read'))[0]).toBe('read 90-120')
+    })
+
+    it('ignores the seed when the cache already holds a run and grows that run instead', async () => {
+        const { reader, load } = readerWithBlock(600, 1200)
+        reader.run = [300, 600]
+        await load(undefined, [900, 930])
+        expect(reader.log.filter(l => l.startsWith('read'))).toEqual(['read 600-900', 'read 900-1200'])
+    })
+
+    it('grows a run lying after the block backward through it', async () => {
+        const { reader, load } = readerWithBlock(0, 600)
+        reader.run = [600, 900]
+        await load()
+        expect(reader.log.filter(l => l.startsWith('read'))).toEqual(['read 300-600', 'read 0-300'])
+    })
+
+    it('starts at the block start when the seed lies outside the block', async () => {
+        const { reader, load } = readerWithBlock(0, 600)
+        await load(undefined, [700, 710])
+        expect(reader.log.filter(l => l.startsWith('read'))[0]).toBe('read 0-300')
+    })
+
+    it('fails a part read that hangs past the part timeout', async () => {
+        const original = GenericSignalReader.LOAD_BLOCK_TIMEOUT
+        GenericSignalReader.LOAD_BLOCK_TIMEOUT = 10
+        try {
+            const { reader, block, load } = readerWithBlock(0, 600)
+            const raw = reader as unknown as Record<string, unknown>
+            raw._readSignalPart = (_start: number, _end: number, _u: boolean, _r: boolean, signal?: AbortSignal) =>
+                new Promise((_resolve, reject) => {
+                    signal?.addEventListener('abort', () => reject(new Error('aborted')))
+                })
+            expect(await load()).toBe(false)
+            expect(block.loaded).toBe(false)
+        } finally {
+            GenericSignalReader.LOAD_BLOCK_TIMEOUT = original
+        }
     })
 })

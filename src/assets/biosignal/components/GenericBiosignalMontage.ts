@@ -17,6 +17,7 @@ import type {
     BiosignalResource,
     BiosignalSetup,
     BiosignalTrend,
+    GetSignalsResponse,
     MontageChannel,
     SetFiltersResponse,
     SignalDataCache,
@@ -24,6 +25,7 @@ import type {
     SignalInterruptionMap,
 } from '#types/biosignal'
 import type {
+    CommonBiosignalSettings,
     ConfigBiosignalMontage,
     ConfigChannelFilter,
     ConfigChannelLayout,
@@ -324,6 +326,48 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
     }
 
     /**
+     * Whether a montage read came back without data for a range the recording's cache does not hold: it ran, every
+     * channel came back empty, and the range is not within the cache status. A read the service displaced, and one
+     * that failed, is not a miss.
+     * @param range - Range of the read in recording time.
+     * @param response - The read's response.
+     */
+    protected _isUnheldMiss (range: number[], response: GetSignalsResponse) {
+        if (
+            !response || response.displaced || response.success === false || !response.signals?.length ||
+            response.signals.some(sig => (sig?.data?.length ?? 0) > 0)
+        ) {
+            return false
+        }
+        const [cacheStart, cacheEnd] = this._recording.signalCacheStatus
+        return !(cacheEnd > cacheStart && cacheStart <= range[0] && cacheEnd >= range[1])
+    }
+
+    /**
+     * Derive a read from raw signals read from the source rather than the cache, or null when the source read fails.
+     * The raw read reaches the filter padding past both ends of the range, so the filters settle as they do on cached
+     * signals.
+     * @param range - Range of the read in recording time.
+     * @param config - Configuration of the read.
+     */
+    protected async _readFromSource (range: number[], config?: ConfigChannelFilter) {
+        const moduleSettings = window.__EPICURRENTS__?.RUNTIME?.SETTINGS?.modules[this._recording.modality] as
+                               unknown as CommonBiosignalSettings | undefined
+        const padding = moduleSettings?.filterPaddingSeconds || 0
+        const raw = await this._recording.getAllRawSignals(
+            [Math.max(0, range[0] - padding), Math.min(range[1] + padding, this._recording.totalDuration)],
+            { direct: true, displaceable: config?.displaceable }
+        )
+        if (!raw?.signals?.length) {
+            return null
+        }
+        return this._service.getSignals(range, {
+            ...config,
+            input: { start: raw.start, end: raw.end, signals: raw.signals },
+        })
+    }
+
+    /**
      * Rebuild the montage's channels once its side order, hidden groups or average exclusions have changed. The
      * worker is remapped before the channels on this thread, so that a read the new channels prompt is answered with
      * them. A concrete montage implements `mapChannels` by setting `channels`, which announces the change.
@@ -465,7 +509,12 @@ export default abstract class GenericBiosignalMontage extends GenericAsset imple
             }
             return derivedSignals
         }
-        const response = await this._service.getSignals(range, config)
+        let response = await this._service.getSignals(range, config)
+        if (!config?.input && this._isUnheldMiss(range, response)) {
+            // The cache does not hold the range, and the reader may take long to reach it while it fills the cache
+            // from elsewhere; derive the read from the source instead.
+            response = (await this._readFromSource(range, config)) ?? response
+        }
         if (!response?.signals || !response.signals.length) {
             if (response?.displaced) {
                 // The read never ran: a newer view took its place, or the worker was released with it waiting. Both

@@ -1865,6 +1865,22 @@ export const trendCoveredEnd = (cachedEnd: number, epochLength: number, step: nu
 }
 
 /**
+ * The start of a computation range, in the epoch-end terms {@link trendEpochRange} reads, whose first epoch is the
+ * first one starting within the signal available from `cachedStart` seconds: the end of the epoch before it, or 0
+ * when that first epoch is epoch 0.
+ * @param cachedStart - Start of the signal available, in seconds.
+ * @param epochLength - Epoch length in seconds.
+ * @param step - Step between epoch starts in seconds.
+ */
+export const trendCoveredStart = (cachedStart: number, epochLength: number, step: number): number => {
+    if (!(cachedStart > 0) || !(step > 0)) {
+        return 0
+    }
+    const first = Math.ceil(cachedStart / step - TREND_EPSILON)
+    return first > 0 ? (first - 1) * step + epochLength : 0
+}
+
+/**
  * A helper method to determine if the signal on the given `channel` should be filtered or not.
  * @param channel - Channel containing the signal.
  * @param defaultFilters - Default filters for this recording.

@@ -560,6 +560,51 @@ describe('GenericBiosignalMontage', () => {
             expect(Log.error).toHaveBeenCalled()
         })
 
+        describe('a view the cache does not hold', () => {
+            const empty = () => ({ data: new Float32Array(), samplingRate: 1 })
+            const raw = { start: 38, end: 52, signals: [signal(), signal()] }
+            /** A montage whose first read misses and whose second, from the given input, answers. */
+            const missingMontage = (cacheStatus: number[]) => {
+                const recording = {
+                    ...mockRecording,
+                    getAllRawSignals: vi.fn().mockResolvedValue(raw),
+                    signalCacheStatus: cacheStatus,
+                }
+                const montage = new TestBiosignalMontage('Test Montage', recording, mockSetup)
+                ;(montage as any)._channels = [{ name: 'a', active: 0 }, { name: 'b', active: 1 }]
+                const getSignals = vi.fn()
+                    .mockResolvedValueOnce({ signals: [empty(), empty()] })
+                    .mockResolvedValueOnce({ signals: [signal(), signal()] })
+                ;(montage as any)._service.getSignals = getSignals
+                return { montage, getSignals, recording: (montage as any)._recording }
+            }
+
+            beforeEach(() => {
+                ;(window as any).__EPICURRENTS__.RUNTIME = {
+                    SETTINGS: { modules: { eeg: { filterPaddingSeconds: 2 } } },
+                }
+            })
+
+            it('should derive the read from a source read reaching the filter padding', async () => {
+                const { montage, getSignals, recording } = missingMontage([0, 30])
+                const response = await montage.getAllSignals([40, 50])
+                expect(recording.getAllRawSignals).toHaveBeenCalledWith(
+                    [38, 52],
+                    { direct: true, displaceable: undefined }
+                )
+                expect(getSignals).toHaveBeenCalledTimes(2)
+                expect(getSignals.mock.calls[1][1].input).toEqual(raw)
+                expect(response?.signals[0].data.length).toBe(2)
+            })
+
+            it('should not read the source for a range the cache holds', async () => {
+                const { montage, getSignals, recording } = missingMontage([0, 60])
+                await montage.getAllSignals([40, 50])
+                expect(recording.getAllRawSignals).not.toHaveBeenCalled()
+                expect(getSignals).toHaveBeenCalledTimes(1)
+            })
+        })
+
         it('should leave the config of a channel read as the caller passed it', async () => {
             const { montage, getSignals } = montageAnswering({ signals: [signal()] })
             const config = { displaceable: false }

@@ -290,3 +290,54 @@ describe('The input copy', () => {
         expect((processor as unknown as Hooks)._inputScratch.length).toBe(2*(5 + 2*3)*SR)
     })
 })
+
+// A rolling window can hold a run of signal that starts after the window does, read first at the view after a jump.
+// The buffer before the run holds no data of the window, so a part starting there has nothing to be derived from.
+describe('A run starting after the window start', () => {
+    test('answers a part starting before the run with an empty part', async () => {
+        const { writer, processor } = await buildPair([[0, DATA_LENGTH]])
+        // Simulate a window whose run starts at 8 s: the samples before it are left over from another window.
+        await writer.setDataFieldValue(BiosignalMutex.SIGNAL_UPDATED_START_NAME, 8*SR, [0])
+        const part = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        expect(part.start).toBe(5)
+        expect(part.signals[0].data.length).toBe(0)
+    })
+    test('derives a part starting at the run start', async () => {
+        const { writer, processor } = await buildPair([[0, DATA_LENGTH]])
+        await writer.setDataFieldValue(BiosignalMutex.SIGNAL_UPDATED_START_NAME, 8*SR, [0])
+        const part = await processor.calculateSignalsForPart(8, 13, false) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(5*SR)
+        expect(part.signals[0].data[0]).toBe(8*SR)
+    })
+})
+
+describe('A run ending short of the recording end', () => {
+    test('answers a part ending after the run with an empty part', async () => {
+        const { processor } = await buildPair([[0, 10]])
+        const part = await processor.calculateSignalsForPart(8, 13, false) as SignalCachePart
+        expect(part.start).toBe(8)
+        expect(part.signals[0].data.length).toBe(0)
+    })
+    test('derives a part ending at the run end', async () => {
+        const { processor } = await buildPair([[0, 10]])
+        const part = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(5*SR)
+        expect(part.signals[0].data[0]).toBe(5*SR)
+    })
+})
+
+describe('A part derived from raw signals the caller supplies', () => {
+    test('derives the read from the input instead of the window', async () => {
+        const { processor } = await buildPair([[0, 5]])
+        // The window holds only the first five seconds; the input holds 20-30 s as a source read answers it.
+        const input = new Float32Array(10*SR)
+        for (let i = 0; i < input.length; i++) {
+            input[i] = 1000 + i
+        }
+        const part = await processor.getSignals([22, 24], {
+            input: { start: 20, end: 30, signals: [{ data: input, samplingRate: SR }] },
+        }) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(2*SR)
+        expect(part.signals[0].data[0]).toBe(1000 + 2*SR)
+    })
+})

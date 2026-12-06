@@ -16,6 +16,7 @@ import {
     SetupChannel,
 } from './biosignal'
 import { MediaDataset } from './dataset'
+import type { SignalCachePart } from './service'
 import { StudyContextCollection } from './study'
 
 /**
@@ -483,6 +484,12 @@ export type ConfigBiosignalSetup = {
 }
 export type ConfigChannelFilter  = {
     /**
+     * Read a raw signal range from the source, leaving the cache as it is, and answer it as read: every channel, with
+     * interruption time left out and `start` and `end` in data time (default false). The answer can be passed back as
+     * `input` to derive a read the cache does not hold. Raw signal reads only.
+     */
+    direct?: boolean
+    /**
      * Whether a newer read may displace this one while it waits for the read in flight (default true). View reads
      * leave it on, since only the newest view is worth deriving; a read whose caller needs every answer, an analysis
      * over several ranges say, sets it to false and is queued in arrival order instead. It holds for montage and raw
@@ -491,6 +498,12 @@ export type ConfigChannelFilter  = {
     displaceable?: boolean
     exclude?: number[]
     include?: number[]
+    /**
+     * Raw signals to derive the read from instead of the cache, as a `direct` raw read answers them. The part should
+     * reach the filter padding past both ends of the read. Honoured only where the read derives signal from it; other
+     * reads ignore it.
+     */
+    input?: SignalCachePart
     /**
      * Skip per-channel filter application during signal extraction. Used by trend computation,
      * which needs the raw derived (active − reference) signal to apply its own band-pass — the

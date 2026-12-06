@@ -49,6 +49,11 @@ const SCOPE = "MontageProcessor"
  * window, where reads are clamped.
  */
 type DerivationInput = {
+    /**
+     * Index of each signal's first sample of the window's data, counted like `lengths`. Reads before it, filter
+     * padding included, repeat that sample as they repeat the first at the window start. Absent means 0 for all.
+     */
+    firsts?: number[]
     lengths: number[]
     offsets: number[]
     signals: Float32Array[]
@@ -146,6 +151,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
      * @param inputRangeEnd - Input window range end (in data units) read with the same entry epoch as `signals`.
      * @param signals - Per-signal live window views read with the same entry epoch.
      * @param config - Additional configuration (optional).
+     * @param firsts - Index of each signal's first sample of the window's data, read with the same entry epoch.
      */
     protected _copyInput (
         start: number,
@@ -154,13 +160,14 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         inputRangeEnd: number,
         signals: Float32Array[],
         config?: ConfigChannelFilter,
+        firsts?: number[],
     ): DerivationInput {
         const lengths = signals.map(sig => sig.length)
         const offsets = new Array<number>(signals.length).fill(0)
         const copies = new Array<Float32Array>(signals.length).fill(new Float32Array())
         const span = this._partSpan(start, end, inputRangeStart, inputRangeEnd)
         if (!span) {
-            return { lengths, offsets, signals: copies }
+            return { firsts, lengths, offsets, signals: copies }
         }
         const spanStarts = new Array<number>(signals.length).fill(Infinity)
         const spanEnds = new Array<number>(signals.length).fill(0)
@@ -180,8 +187,9 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                 this._filters
             )
             // The derivation reads within the padded part and clamps each read to the active signal's samples, so the
-            // first and last of them stand in for any padding past the window edges.
-            const readStart = Math.min(Math.max(filterStart, 0), activeLen - 1)
+            // first and last of them stand in for any padding past the window edges or before the window's data.
+            const first = Math.min(firsts?.[this._activeIndex(chan)] ?? 0, activeLen - 1)
+            const readStart = Math.min(Math.max(filterStart, first), activeLen - 1)
             const readEnd = Math.max(Math.min(filterEnd, activeLen), readStart + 1)
             const inputs = [
                 ...(Array.isArray(chan.active) ? chan.active : [chan.active]),
@@ -219,7 +227,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             copies[i] = this._inputScratch.subarray(position, position + size)
             position += size
         }
-        return { lengths, offsets, signals: copies }
+        return { firsts, lengths, offsets, signals: copies }
     }
 
     /**
@@ -247,7 +255,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             return this._emptyPartFor(start, end)
         }
         const [cacheStart, cacheEnd] = span
-        const { lengths: LENGTHS, offsets: OFFSETS, signals: SIGNALS } = input
+        const { firsts: FIRSTS, lengths: LENGTHS, offsets: OFFSETS, signals: SIGNALS } = input
         const relStart = cacheStart - inputRangeStart
         const relEnd = cacheEnd - inputRangeStart
         /** This holds the derived signals. */
@@ -293,6 +301,7 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             // decide to filter: a recording default reaches a channel only for the types configured to take it.
             const { highpass, lowpass, notch } = getChannelFilters(chan, this._filters, this._settings)
             const activeLen = LENGTHS[this._activeIndex(chan)] || 0
+            const firstSample = Math.max(0, Math.min(FIRSTS?.[this._activeIndex(chan)] ?? 0, activeLen - 1))
             // Get filter padding for the channel ignoring possible interruptions.
             const {
                 filterLen,
@@ -378,7 +387,9 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                 // Clamp reads to the signal edges so out-of-range filter padding repeats the edge value (a constant
                 // DC) instead of zero. A high-pass on a zero-padded, DC-offset signal — e.g. accelerometry sitting on
                 // its ~1 g gravity baseline — would otherwise ring down from the offset across the first seconds.
-                const sn = n < 0 ? 0 : (n >= activeLen ? activeLen - 1 : n)
+                // The first sample of the window's data is an edge too, since the buffer before it holds no data of
+                // this window.
+                const sn = n < firstSample ? firstSample : (n >= activeLen ? activeLen - 1 : n)
                 // Check if the average for this particular datapoint has already been calculated.
                 if (chan.averaged && avgMap[sn] !== undefined) {
                     refAvg = avgMap[sn]
@@ -518,6 +529,56 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
     }
 
     /**
+     * Whether a part reads samples outside the run of signal the reader has written into the window, for a channel the
+     * request reads: it starts before the run starts, or ends after the run ends short of the end of the recording.
+     * Derived there, a part would repeat the run's edge sample over the samples the run does not hold. The part is
+     * first clamped to the window, as {@link _partSpan} clamps it, so only data missing inside the window counts.
+     * @param start - Part start in seconds of recording time.
+     * @param end - Part end in seconds of recording time.
+     * @param inputRangeStart - Input window range start (in data units).
+     * @param inputRangeEnd - Input window range end (in data units).
+     * @param signals - The window-anchored input signals, each ending where its run ends.
+     * @param firsts - Index of each input signal's first sample of the window's data; none means the window start.
+     * @param config - Additional configuration (optional).
+     */
+    protected _readsOutsideData (
+        start: number,
+        end: number,
+        inputRangeStart: number,
+        inputRangeEnd: number,
+        signals: Float32Array[],
+        firsts: number[] | undefined,
+        config?: ConfigChannelFilter,
+    ) {
+        const clamp = (time: number) => Math.max(0, Math.min(time, this._totalRecordingLength))
+        const convertedStart = this._recordingTimeToCacheTime(clamp(start))
+        const convertedEnd = this._recordingTimeToCacheTime(clamp(end))
+        if (convertedStart === NUMERIC_ERROR_VALUE || convertedEnd === NUMERIC_ERROR_VALUE) {
+            return false
+        }
+        const relStart = Math.max(convertedStart, inputRangeStart, 0) - inputRangeStart
+        const relEnd = Math.min(convertedEnd, inputRangeEnd) - inputRangeStart
+        for (const chan of this._requestedChannels(config)) {
+            if (!chan || !chan.samplingRate || !shouldDisplayChannel(chan, false, this._settings)) {
+                continue
+            }
+            const index = this._activeIndex(chan)
+            const first = firsts?.[index] ?? 0
+            const length = signals[index]?.length ?? 0
+            // Half a sample of slack: the part bounds and the run bounds are rounded to samples separately.
+            if (relStart*chan.samplingRate < first - 0.5) {
+                return true
+            }
+            const runEnd = inputRangeStart + length/chan.samplingRate
+            const runEndsShort = runEnd < this._totalDataLength - 1/chan.samplingRate
+            if (relEnd*chan.samplingRate > length + 0.5 && runEndsShort) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
      * The montage channels a request asks for, in request order. An include list names the whole result; without one,
      * an exclude list removes channels from the montage's.
      * @param config - Additional configuration (optional).
@@ -572,13 +633,16 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             const inputRangeStart = mutex.inputRangeStartSync()
             const inputRangeEnd = mutex.inputRangeEndSync()
             const signals = mutex.inputSignalsSync()
+            const firsts = mutex.inputSignalUpdatedStartsSync() ?? undefined
             if (
                 epochAtEntry === null || epochAtEntry % 2 !== 0 ||
-                inputRangeStart === null || inputRangeEnd === null || !signals
+                inputRangeStart === null || inputRangeEnd === null || !signals ||
+                this._readsOutsideData(start, end, inputRangeStart, inputRangeEnd, signals, firsts, config)
             ) {
+                // A part reaching outside the window's data would be derived from samples the run does not hold.
                 derived = this._emptyPartFor(start, end)
             } else {
-                const input = this._copyInput(start, end, inputRangeStart, inputRangeEnd, signals, config)
+                const input = this._copyInput(start, end, inputRangeStart, inputRangeEnd, signals, config, firsts)
                 derived = mutex.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) === epochAtEntry
                           ? this._derivePartFromInput(start, end, inputRangeStart, inputRangeEnd, input, config)
                           : this._emptyPartFor(start, end)
@@ -640,8 +704,25 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
         }
         let requestedSigs: SignalCachePart | null = null
         // If pre-caching is enabled, check whether the requested range is already in the cache.
-        const updated = this._settings.precacheMontages && await this.getSignalUpdatedRange()
-        if (!updated || updated.start === NUMERIC_ERROR_VALUE ||  updated.start > range[0] || updated.end < range[1]) {
+        const updated = !config?.input && this._settings.precacheMontages && await this.getSignalUpdatedRange()
+        if (config?.input) {
+            // Raw signals read from the source for this request, since the cache does not hold the range.
+            const input = config.input
+            requestedSigs = this._derivePartFromInput(
+                range[0],
+                range[1],
+                input.start,
+                input.end,
+                {
+                    lengths: input.signals.map(sig => sig.data.length),
+                    offsets: input.signals.map(() => 0),
+                    signals: input.signals.map(sig => sig.data),
+                },
+                config
+            )
+        } else if (
+            !updated || updated.start === NUMERIC_ERROR_VALUE ||  updated.start > range[0] || updated.end < range[1]
+        ) {
             // Retrieve missing signals (result channels will be filtered according to include/exclude).
             requestedSigs = (await this.calculateSignalsForPart(range[0], range[1], false, config)) as SignalCachePart
             if (!requestedSigs) {

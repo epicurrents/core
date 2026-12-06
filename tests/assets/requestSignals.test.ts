@@ -41,6 +41,10 @@ class TestReader extends GenericSignalReader {
     autoLoad = false
     /** Gated block loads in arrival order; resolve one to let the queue proceed. */
     blockLoads: PendingLoad[] = []
+    /** When true, blocks load through the real loader and every part read hangs until aborted. */
+    hangParts = false
+    /** Ranges read from the source, in order. */
+    directReads: number[][] = []
 
     constructor () {
         super(Float32Array)
@@ -50,7 +54,16 @@ class TestReader extends GenericSignalReader {
         return time
     }
 
-    protected async _loadBlock (idx: number, signal?: AbortSignal): Promise<boolean> {
+    protected async _loadBlockPart (_idx: number, _start: number, _end: number, signal?: AbortSignal) {
+        return new Promise<boolean>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+    }
+
+    protected async _loadBlock (idx: number, signal?: AbortSignal, seed?: number[]): Promise<boolean> {
+        if (this.hangParts) {
+            return super._loadBlock(idx, signal, seed)
+        }
         const blocks = (this as unknown as { _dataBlocks: { loaded: boolean }[] })._dataBlocks
         if (this.autoLoad) {
             blocks[idx].loaded = true
@@ -74,6 +87,11 @@ class TestReader extends GenericSignalReader {
     }
 
     async getSignals (range: number[], _config?: ConfigChannelFilter): Promise<SignalCachePart> {
+        return { start: range[0], end: range[1], signals: [] }
+    }
+
+    protected async _readDirect (range: number[]): Promise<SignalCachePart | null> {
+        this.directReads.push(range)
         return { start: range[0], end: range[1], signals: [] }
     }
 }
@@ -197,17 +215,19 @@ describe('requestSignals on the rolling path', () => {
         reader.autoLoad = true
         reader.blockLoads[0].resolve(true)
     })
-    test('a hung load times out to error and the queue keeps working', async () => {
+    test('a hung part read times out to error and the queue keeps working', async () => {
         const originalTimeout = GenericSignalReader.LOAD_BLOCK_TIMEOUT
         GenericSignalReader.LOAD_BLOCK_TIMEOUT = 20
         try {
             const { reader } = await setupReader()
+            reader.hangParts = true
             const request = await reader.requestSignals([5, 15])
             expect(request.status).toBe('pending')
-            // Never resolve any load: each one times out via the merged abort signal.
+            // No part read ever lands: each one times out on its own timer.
             const result = await (request as { ready: Promise<SignalRequest> }).ready
             expect(result.status).toBe('error')
             // The queue is not wedged: a subsequent request with instant loads succeeds.
+            reader.hangParts = false
             reader.autoLoad = true
             const retry = await reader.requestSignals([5, 15])
             if (retry.status === 'pending') {
@@ -241,6 +261,68 @@ describe('requestSignals on the rolling path', () => {
         expect(reader.blockLoads.length).toBe(0)
         const rangeAfter = [await mutex.outputRangeStart, await mutex.outputRangeEnd]
         expect(rangeAfter).toStrictEqual(rangeBefore)
+    })
+})
+
+describe('where a slide starts and how a view ahead of it is served', () => {
+    test('loads the centre block first, then the blocks after it, then the ones before', async () => {
+        const { reader } = await setupReader()
+        const request = await reader.requestSignals([25, 30])
+        expect(request.status).toBe('pending')
+        const order = [] as number[]
+        for (let i = 0; i < 3; i++) {
+            await until(() => reader.blockLoads.length === i + 1)
+            order.push(reader.blockLoads[i].idx)
+            reader.blockLoads[i].resolve(true)
+        }
+        expect(order).toEqual([2, 3, 1])
+        await (request as { ready: Promise<SignalRequest> }).ready
+    })
+    test('a request starting the slide on an empty cache waits for its own seed, not a source read', async () => {
+        const { reader } = await setupReader()
+        const request = await reader.requestSignals([25, 30])
+        await until(() => reader.blockLoads.length === 1)
+        expect(reader.directReads).toEqual([])
+        reader.autoLoad = true
+        reader.blockLoads[0].resolve(true)
+        await (request as { ready: Promise<SignalRequest> }).ready
+        expect(reader.directReads).toEqual([])
+    })
+    test('a view the running slide does not read first is read from the source at once', async () => {
+        const { reader } = await setupReader()
+        const first = await reader.requestSignals([25, 30])
+        await until(() => reader.blockLoads.length === 1)
+        // Same window, outside the seed: the slide is joined and the view is read from the source.
+        const second = await reader.requestSignals([21, 23])
+        expect(second.status).toBe('pending')
+        const result = await (second as { ready: Promise<SignalRequest> }).ready
+        expect(result.status).toBe('ready')
+        expect(reader.directReads).toEqual([[21, 23]])
+        // The slide carries on: its first load is still the one in flight.
+        expect(reader.blockLoads.length).toBe(1)
+        expect(reader.blockLoads[0].signal?.aborted).toBe(false)
+        reader.autoLoad = true
+        reader.blockLoads[0].resolve(true)
+        expect((await (first as { ready: Promise<SignalRequest> }).ready).status).toBe('superseded')
+    })
+})
+
+describe('positioning the window for a view', () => {
+    type Slider = { _slideToBlock: (c: number, p: number) => Promise<boolean> }
+    const slideTo = (reader: TestReader, center: number, position: number) =>
+        (reader as unknown as Slider)._slideToBlock(center, position)
+
+    test('returns at once for a view the running slide does not read first, leaving the slide running', async () => {
+        const { reader } = await setupReader()
+        const first = await reader.requestSignals([25, 30])
+        await until(() => reader.blockLoads.length === 1)
+        // Block 2 holds 21 s; the slide started at its seed of 25-30 s and has not read anything yet.
+        expect(await slideTo(reader, 2, 21)).toBe(true)
+        expect(reader.blockLoads.length).toBe(1)
+        expect(reader.blockLoads[0].signal?.aborted).toBe(false)
+        reader.autoLoad = true
+        reader.blockLoads[0].resolve(true)
+        await (first as { ready: Promise<SignalRequest> }).ready
     })
 })
 
