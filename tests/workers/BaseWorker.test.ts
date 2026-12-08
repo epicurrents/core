@@ -7,10 +7,18 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { WorkerMessage } from '#types/service'
+import { Log } from 'scoped-event-log'
 import { BaseWorker } from '#workers/base.worker'
 
 vi.mock('scoped-event-log', () => ({
-    Log: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
+    Log: {
+        debug: vi.fn(),
+        error: vi.fn(),
+        info: vi.fn(),
+        setPrintThreshold: vi.fn(),
+        setWorkerForwardThreshold: vi.fn(),
+        warn: vi.fn(),
+    },
 }))
 
 /** Responses the worker posts back to its service. */
@@ -89,5 +97,77 @@ describe('BaseWorker commission dispatch', () => {
         await expect(worker.handleMessage(message('ok', 5))).resolves.toBe(true)
         expect(posted).toHaveLength(1)
         expect(posted[0].success).toBe(true)
+    })
+})
+
+/** A worker on a thread of its own, which is where the log thresholds apply. */
+class ThreadWorker extends TestWorker {
+    protected override _onWorkerThread () {
+        return true
+    }
+}
+
+/** A worker mapping its own `update-settings`, as one that reads the settings does. */
+class SettingsWorker extends BaseWorker {
+    received = [] as WorkerMessage['data'][]
+    constructor () {
+        super()
+        this.extendActionMap([
+            ['update-settings', (data) => {
+                this.received.push(data)
+                return Promise.resolve(true)
+            }],
+        ])
+    }
+}
+
+describe('BaseWorker broadcasts', () => {
+    beforeEach(() => {
+        posted = []
+        vi.stubGlobal('postMessage', (msg: unknown) => {
+            posted.push(msg as Record<string, unknown>)
+        })
+        vi.mocked(Log.setPrintThreshold).mockClear()
+        vi.mocked(Log.setWorkerForwardThreshold).mockClear()
+        vi.mocked(Log.warn).mockClear()
+    })
+
+    it('takes a settings update it has no use for without a warning or a reply', async () => {
+        const worker = new TestWorker()
+        await expect(worker.handleMessage({ data: { action: 'update-settings', settings: {} } } as WorkerMessage))
+            .resolves.toBe(true)
+        expect(posted).toHaveLength(0)
+        expect(Log.warn).not.toHaveBeenCalled()
+    })
+
+    it('leaves a settings update to a worker that maps its own', async () => {
+        const worker = new SettingsWorker()
+        await expect(worker.handleMessage({ data: { action: 'update-settings', settings: {} } } as WorkerMessage))
+            .resolves.toBe(true)
+        expect(worker.received).toHaveLength(1)
+    })
+
+    it('applies the log thresholds on a worker thread, without a warning or a reply', async () => {
+        const worker = new ThreadWorker()
+        await expect(worker.handleMessage({ data: { action: 'log-set-print-threshold', level: 'DEBUG' } } as WorkerMessage))
+            .resolves.toBe(true)
+        await expect(
+            worker.handleMessage({ data: { action: 'log-set-worker-forward-threshold', level: 'WARN' } } as WorkerMessage)
+        ).resolves.toBe(true)
+        expect(Log.setPrintThreshold).toHaveBeenCalledWith('DEBUG')
+        expect(Log.setWorkerForwardThreshold).toHaveBeenCalledWith('WARN')
+        expect(posted).toHaveLength(0)
+        expect(Log.warn).not.toHaveBeenCalled()
+    })
+
+    it('leaves the log thresholds alone on the main thread, where the log that sent them already holds them', async () => {
+        // A substitute runs these handlers on the main thread and is registered with the log, so setting the
+        // threshold there would post the same message back to it without end.
+        const worker = new TestWorker()
+        await expect(worker.handleMessage({ data: { action: 'log-set-print-threshold', level: 'DEBUG' } } as WorkerMessage))
+            .resolves.toBe(true)
+        expect(Log.setPrintThreshold).not.toHaveBeenCalled()
+        expect(posted).toHaveLength(0)
+        expect(Log.warn).not.toHaveBeenCalled()
     })
 })

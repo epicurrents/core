@@ -18,6 +18,17 @@ export abstract class BaseWorker {
      * The boolean value returned by the handler indicates whether the operation was successful or not.
      */
     protected _actionMap = new Map<string, (message: WorkerMessage['data']) => Promise<boolean>>()
+    /**
+     * Handlers of the messages posted to every worker rather than to the ones that asked for them: the settings
+     * snapshot a service relays on each settings change, and the log thresholds the log posts to every worker
+     * registered with it. A worker's own action map takes precedence, so one that reads the settings maps
+     * `update-settings` itself. None of them is answered, since none carries a request number to answer.
+     */
+    protected _broadcastMap = new Map<string, (message: WorkerMessage['data']) => Promise<boolean>>([
+        ['log-set-print-threshold', (data) => this._setLogThreshold(data)],
+        ['log-set-worker-forward-threshold', (data) => this._setLogThreshold(data)],
+        ['update-settings', (data) => this._ignoreBroadcast(data)],
+    ])
     /** Namespace within the global options. */
     protected _namespace = ''
 
@@ -67,6 +78,22 @@ export abstract class BaseWorker {
     }
 
     /**
+     * Take a broadcast this worker has no use for.
+     * @param _msgData - Data property from the message to the worker.
+     */
+    // The no-op needs no await, but the signature is the action map's.
+    // eslint-disable-next-line @typescript-eslint/require-await
+    protected async _ignoreBroadcast (_msgData: WorkerMessage['data']) {
+        return true
+    }
+    /**
+     * Whether this worker runs on a thread of its own. A substitute running the worker's handlers on the main thread
+     * is answered no.
+     */
+    protected _onWorkerThread () {
+        return typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope
+    }
+    /**
      * Deliver a reply to whoever commissioned this worker.
      *
      * Every reply this class and its subclasses produce goes through here — the success and failure
@@ -80,6 +107,27 @@ export abstract class BaseWorker {
      */
     protected _postMessage (reply: WorkerMessage['data']) {
         postMessage(reply)
+    }
+    /**
+     * Mirror a log threshold set on the main thread in this worker's log, which reads the forward threshold to decide
+     * which events are worth posting to the main thread. On the main thread the log that sent the threshold already
+     * holds it, and setting it again there would post the same message back to the substitute without end.
+     * @param msgData - Data property from the message to the worker, carrying the `level`.
+     */
+    // The setter needs no await, but the signature is the action map's.
+    // eslint-disable-next-line @typescript-eslint/require-await
+    protected async _setLogThreshold (msgData: WorkerMessage['data']) {
+        const level = (msgData as WorkerMessage['data'] & { level?: unknown }).level
+        if (!this._onWorkerThread() || typeof level !== 'string') {
+            return true
+        }
+        const threshold = level as Parameters<typeof Log.setPrintThreshold>[0]
+        if (msgData.action === 'log-set-print-threshold') {
+            Log.setPrintThreshold(threshold)
+        } else {
+            Log.setWorkerForwardThreshold(threshold)
+        }
+        return true
     }
     /**
      * Return a success response to the service.
@@ -137,7 +185,7 @@ export abstract class BaseWorker {
             return this._failure(message.data || {}, `Worker commission did not contain data or an action.`)
         }
         const action = message.data.action
-        const handler = this._actionMap.get(action)?.bind(this)
+        const handler = (this._actionMap.get(action) ?? this._broadcastMap.get(action))?.bind(this)
         if (!handler) {
             // The reply settles the commission, but only the caller sees it, and a caller that
             // posted without waiting for one sees nothing at all.
