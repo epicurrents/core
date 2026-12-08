@@ -165,3 +165,93 @@ describe('TrendProcessor spectrogram', () => {
         }
     })
 })
+
+describe('TrendProcessor epochs across a gap', () => {
+    const EPOCH_LENGTH = 10
+
+    /**
+     * Epoch values and qualities of a trend over a recording of `DURATION` seconds with one interruption of
+     * `gapDuration` seconds starting at `gapDataStart` seconds of data time. The source channel holds a 10 Hz rhythm
+     * before the gap and a 20 Hz one after it.
+     * @param type - Trend type.
+     * @param gapDataStart - Start of the gap in data time.
+     * @param gapDuration - Length of the gap.
+     */
+    const epochsAround = async (type: 'amplitude' | 'spectrogram', gapDataStart: number, gapDuration: number) => {
+        const dataDuration = DURATION - gapDuration
+        const source = Float32Array.from({ length: dataDuration*SAMPLING_RATE }, (_v, i) => {
+            const time = i/SAMPLING_RATE
+            return 20e-6*Math.sin(2*Math.PI*(time < gapDataStart ? 10 : 20)*time)
+        })
+        const cache = {
+            asCachePart: () => ({ signals: [{ data: source }, { data: new Float32Array(source.length) }] }),
+            outputRangeEnd: dataDuration,
+            outputRangeStart: 0,
+        } as unknown as SignalDataCache
+        const processor = new TrendProcessor(
+            { trends: { amplitude: {}, spectrogram: {} } } as unknown as CommonBiosignalSettings,
+            () => {},
+        )
+        processor.setupWithCache(cache, dataDuration, DURATION)
+        ;(processor as unknown as { _inputChannelSamplingRates: number[] })._inputChannelSamplingRates = [
+            SAMPLING_RATE, SAMPLING_RATE,
+        ]
+        processor.setInterruptions(new Map([[gapDataStart, gapDuration]]))
+        processor.setupTrend(type, {
+            derivation: { referenceChannels: [1], sourceChannels: [0], type },
+            downsamplingMethod: 'average',
+            epochLength: EPOCH_LENGTH,
+            maxFreqHz: 30,
+            samplingRate: 1/EPOCH_LENGTH,
+        } as Parameters<TrendProcessor['setupTrend']>[1])
+        const compute = (processor as unknown as {
+            _computeTrendEpochValues: (
+                name: string, index: number, quality: { coverage?: number }
+            ) => Promise<number[] | null>
+        })._computeTrendEpochValues.bind(processor)
+        const epochs = [] as { coverage?: number, values: number[] | null }[]
+        for (let i = 0; i < DURATION/EPOCH_LENGTH; i++) {
+            const quality = {} as { coverage?: number }
+            const values = await compute(type, i, quality)
+            epochs.push({ coverage: quality.coverage, values })
+        }
+        return epochs
+    }
+    const peakBin = (power: number[]) => power.indexOf(Math.max(...power))
+
+    it('computes a spectrogram epoch straddling a gap from the signal it holds', async () => {
+        // The gap spans 23-29 s of recording time, inside the third epoch, which holds signal on both sides of it.
+        const epochs = await epochsAround('spectrogram', 23, 6)
+        expect(epochs.every(epoch => epoch.values !== null)).toBe(true)
+        expect(peakBin(epochs[2].values!)).toBe(10)
+        expect(epochs[2].coverage).toBeCloseTo(0.3, 2)
+        expect(peakBin(epochs[3].values!)).toBe(20)
+    })
+
+    it('reads the longer run of signal, after the gap when that one is longer', async () => {
+        // The gap spans 21-27 s: one second of signal before it in the third epoch, three after it.
+        const epochs = await epochsAround('spectrogram', 21, 6)
+        expect(peakBin(epochs[2].values!)).toBe(20)
+        expect(epochs[2].coverage).toBeCloseTo(0.3, 2)
+    })
+
+    it('leaves empty an epoch whose longest run of signal is under a second', async () => {
+        // The gap spans 20.5-29.6 s, leaving the third epoch half a second before it and 0.4 seconds after.
+        const epochs = await epochsAround('spectrogram', 20.5, 9.1)
+        expect(epochs[2].values).toBeNull()
+        expect(epochs[1].values).not.toBeNull()
+        expect(epochs[3].values).not.toBeNull()
+    })
+
+    it('leaves empty an epoch inside a gap', async () => {
+        const epochs = await epochsAround('spectrogram', 15, 20)
+        expect(epochs[2].values).toBeNull()
+    })
+
+    it('leaves an amplitude epoch straddling a gap empty, its band-pass being unreliable on a part', async () => {
+        const epochs = await epochsAround('amplitude', 23, 6)
+        expect(epochs[2].values).toBeNull()
+        expect(epochs[1].values).not.toBeNull()
+        expect(epochs[3].values).not.toBeNull()
+    })
+})

@@ -32,6 +32,11 @@ const SCOPE = 'TrendProcessor'
 /** Volts → microvolts. EDF signals are decoded to V; aEEG math is defined in µV. */
 const V_TO_UV = 1e6
 
+/**
+ * Shortest run of signal, in seconds, a frequency-domain epoch overlapping an interruption is computed from. The
+ * spectrogram's bins are 1 Hz wide, and a shorter run cannot resolve them.
+ */
+const MIN_PARTIAL_EPOCH_SEC = 1
 /** Yield to the event loop every this many epochs so the UI stays responsive. */
 const YIELD_EVERY = 5
 /**
@@ -435,24 +440,34 @@ export default class TrendProcessor {
         if (endTime - startTime <= 0) {
             return null
         }
-        // Gap check: any epoch that overlaps an interruption is treated as a gap epoch.
-        // Return null so the epoch is not posted and its signal positions stay empty.
-        // Amplitude trends previously used [NaN, NaN] as a positional sentinel, but that
-        // only works when signal.length === 2 per epoch. For variable-length epochs
-        // (spectrogram: `bins` values) the sentinel would be spliced at the wrong offset
-        // and corrupt surrounding pre-gap data.
+        // The part of the epoch read: all of it, or for an epoch overlapping an interruption the longest run of
+        // signal it holds. A gap epoch returns null, so the epoch is not posted and its signal positions stay empty;
+        // a positional sentinel such as [NaN, NaN] would be spliced at the wrong offset for a type whose epochs are
+        // not two values long. An amplitude epoch overlapping a gap is always one, since the aEEG band-pass is
+        // unreliable on part of an epoch. A frequency-domain epoch is computed from its longest run, the spectrum of
+        // a run being what the rest of the epoch would have shown, and its coverage says how much of the epoch that
+        // was. A run spanning the gap is never read, as the jump across it would spread over every frequency.
+        let readStart = startTime
+        let readEnd = endTime
         if (this._interruptions.size > 0 && this._epochOverlapsGap(startTime, endTime)) {
-            return null
+            if (trendProps.derivation.type === 'amplitude') {
+                return null
+            }
+            const run = this._longestSignalRun(startTime, endTime)
+            if (!run || run[1] - run[0] < Math.min(MIN_PARTIAL_EPOCH_SEC, endTime - startTime)) {
+                return null
+            }
+            [readStart, readEnd] = run
         }
         // Convert recording-time epoch boundaries to data time (gap-exclusive) before
         // indexing into the SAB. Without this, epochs after any gap would sample the
         // wrong region of the SAB (which stores signal in gap-exclusive data time).
         const dataStart = this._interruptions.size > 0
-            ? startTime - this._getInterruptionTimeBefore(startTime)
-            : startTime
+            ? readStart - this._getInterruptionTimeBefore(readStart)
+            : readStart
         const dataEnd = this._interruptions.size > 0
-            ? endTime - this._getInterruptionTimeBefore(endTime)
-            : endTime
+            ? readEnd - this._getInterruptionTimeBefore(readEnd)
+            : readEnd
         // Read signal arrays. Mutex (SAB) path: read via input views.
         // Plain-cache (no-SAB) path: read from the cache's own output.
         let allSignals: Float32Array[]
@@ -643,8 +658,7 @@ export default class TrendProcessor {
 
     /**
      * Returns true when the epoch `[startRec, endRec]` (both in recording time) overlaps
-     * any interruption. Epochs that touch a gap boundary are also considered gap epochs
-     * because partial-epoch aEEG computation produces unreliable bandpass results.
+     * any interruption.
      */
     protected _epochOverlapsGap (startRec: number, endRec: number): boolean {
         let priorGapTotal = 0
@@ -701,6 +715,38 @@ export default class TrendProcessor {
             total += duration
         }
         return total
+    }
+
+    /**
+     * The longest run of signal within `[startRec, endRec]`, in recording time, between the interruptions overlapping
+     * it, or null when interruptions cover all of it. Of runs equally long, the first.
+     * @param startRec - Start of the span in recording time.
+     * @param endRec - End of the span in recording time.
+     */
+    protected _longestSignalRun (startRec: number, endRec: number): [number, number] | null {
+        let best: [number, number] | null = null
+        let runStart = startRec
+        let priorGapTotal = 0
+        const consider = (start: number, end: number) => {
+            if (end > start && (!best || end - start > best[1] - best[0])) {
+                best = [start, end]
+            }
+        }
+        for (const [dataStart, duration] of this._interruptions) {
+            const gapStartRec = dataStart + priorGapTotal
+            const gapEndRec = gapStartRec + duration
+            priorGapTotal += duration
+            if (gapEndRec <= runStart) {
+                continue
+            }
+            if (gapStartRec >= endRec) {
+                break
+            }
+            consider(runStart, Math.min(gapStartRec, endRec))
+            runStart = gapEndRec
+        }
+        consider(runStart, endRec)
+        return best
     }
 
     /**
