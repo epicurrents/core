@@ -37,6 +37,8 @@ export default class ServiceMemoryManager extends GenericService implements Memo
      */
     protected _managed = new Map<string, ManagedService>()
     protected _masterLock: Int32Array
+    /** Handlers told of each rearrange's moves, by subscriber; see {@link onRearrange}. */
+    protected _rearrangeHandlers = new Map<string, (moves: BufferRangeMove[]) => void>()
     protected _requestNum = 0
 
     /**
@@ -235,6 +237,10 @@ export default class ServiceMemoryManager extends GenericService implements Memo
         return false
     }
 
+    onRearrange (handler: (moves: BufferRangeMove[]) => void, subscriber: string) {
+        this._rearrangeHandlers.set(subscriber, handler)
+    }
+
     async release (...services: (string | AssetService)[]): Promise<ReleaseAssetResponse> {
         const serviceIds = [] as string[]
         const bufferRanges = [] as number[][]
@@ -377,10 +383,29 @@ export default class ServiceMemoryManager extends GenericService implements Memo
                 }
             }
         }
+        // What reads a managed region without holding an allocation is out of the loop above: a montage
+        // computing from its recording's signals, or the export properties a montage is set up from
+        // later. Unfollowed, it keeps reading where the region was, which the rearrange has freed.
+        if (moves.length) {
+            for (const [subscriber, handler] of this._rearrangeHandlers) {
+                try {
+                    handler(moves)
+                } catch (e) {
+                    Log.error(
+                        `Rearrange handler of ${subscriber.slice(0, 8)} threw: ${(e as Error)?.message ?? e}.`,
+                        SCOPE
+                    )
+                }
+            }
+        }
         // TODO: Unlock buffers in each service.
         await Promise.all(this._managed.values().map(async managed => {
             managed // TODO: Unlock buffer.
         }))
+    }
+
+    removeRearrangeHandler (subscriber: string) {
+        this._rearrangeHandlers.delete(subscriber)
     }
 
     async shutdown () {
@@ -393,6 +418,7 @@ export default class ServiceMemoryManager extends GenericService implements Memo
         // Clearing `_managed` first is what makes that skip cheaply if anything does reach it.
         const services = [...this._managed.values()]
         this._managed.clear()
+        this._rearrangeHandlers.clear()
         await Promise.all(services.map(async managed => {
             // One service failing to unload must not leave the worker running, so each failure is
             // reported and the teardown carries on.

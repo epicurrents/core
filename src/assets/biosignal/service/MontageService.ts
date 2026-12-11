@@ -32,10 +32,10 @@ import type {
 } from '#types/service'
 import { Log } from 'scoped-event-log'
 import GenericService from '#assets/service/GenericService'
-import { MutexExportProperties } from 'asymmetric-io-mutex'
+import { type BufferRangeMove, type MutexExportProperties } from 'asymmetric-io-mutex'
 import SignalReadQueue from './SignalReadQueue'
 import { mapSignalsToSamplingRates } from '#util/signal'
-import { toPlainData } from '#util/worker'
+import { shiftMutexProperties, toPlainData } from '#util/worker'
 
 const SCOPE = "MontageService"
 /**
@@ -73,6 +73,11 @@ export default class MontageService extends GenericService implements BiosignalM
         interruptions: null as SignalInterruptionMap | null,
         worker: false,
     }
+    /**
+     * The memory manager whose rearranges the service follows, kept apart from `_manager`: a worker shutdown lets go
+     * of that one, and the subscription has to be removed from the manager it was made with.
+     */
+    private _followedManager: MemoryManager | null = null
     /** Commissions sent and not yet answered, which a stopping worker is given time to answer. */
     private _inFlight = new Set<Promise<void>>()
     private _montage: BiosignalMontage
@@ -102,7 +107,9 @@ export default class MontageService extends GenericService implements BiosignalM
         }
         let worker: Worker | undefined
         let createWorker: (() => Worker) | null = null
-        if (manager && overrideWorker !== 'substitute') {
+        // The substitute stands in where there is no shared buffer, so it has no views for a rearrange to move.
+        const followsRearranges = !!manager && overrideWorker !== 'substitute'
+        if (followsRearranges) {
             const getOverrideWorker = window.__EPICURRENTS__.RUNTIME?.WORKERS.get(overrideWorker || 'montage')
             createWorker = getOverrideWorker ? getOverrideWorker : () => new InlineMontageWorker()
             // A precaching montage fills its output buffer whether or not anything reads from it, so it needs its
@@ -118,6 +125,10 @@ export default class MontageService extends GenericService implements BiosignalM
         this._montage = montage
         this._createWorker = createWorker
         this._worker?.addEventListener('message', this.handleMessage.bind(this))
+        if (manager && followsRearranges) {
+            manager.onRearrange(moves => this._followRearrange(moves), this.id)
+            this._followedManager = manager
+        }
     }
 
     /** Is the worker yet to be started on demand. */
@@ -300,6 +311,43 @@ export default class MontageService extends GenericService implements BiosignalM
     }
 
     /**
+     * Follow a rearrange of the shared buffer. The montage reads its recording's signals through views into the
+     * recording's region, and a montage that does not precache holds no allocation, so the manager does not reposition
+     * it. Unfollowed, the worker running now and the input stored for the next one both keep pointing at where the
+     * region was, and the montage comes up empty once the region is freed.
+     * @param moves - The region moves of the rearrange.
+     */
+    private _followRearrange (moves: BufferRangeMove[]) {
+        // A managed service has had the moves with its own range already.
+        if (this._followedManager?.getService(this.id)) {
+            return
+        }
+        const input = this._deferredSetup.input
+        if (input?.kind === 'mutex') {
+            this._deferredSetup.input = { kind: 'mutex', props: shiftMutexProperties(input.props, moves) }
+        }
+        this._mutex?.shiftInputPositions(moves)
+        // A worker that has not started is set up from the input shifted above. One that has, starting included, was
+        // posted its input before this, and takes the moves after it.
+        if (!this._worker) {
+            return
+        }
+        this._commissionWorker(
+            'set-buffer-range',
+            new Map<string, unknown>([['moves', moves]]),
+        ).promise.catch((e: unknown) => {
+            // A worker shutting down may reject it, and the next one is set up from the shifted input. A worker that
+            // stays reads from where the signals were.
+            const reason = `Montage '${this.name}' did not take a buffer move: ${(e as Error)?.message ?? e}.`
+            if (this._stopping) {
+                Log.debug(reason, SCOPE)
+            } else {
+                Log.warn(reason, SCOPE)
+            }
+        })
+    }
+
+    /**
      * Copy montage state for a commission as plain data. A host application may wrap the montage, and the service
      * reached through it, in reactive proxies, and a worker started on demand is set up from inside such a call, where
      * every object read off `this` is a proxy that cannot be posted to a worker. Binary data stays by reference.
@@ -454,6 +502,8 @@ export default class MontageService extends GenericService implements BiosignalM
         // A stop in progress has a shutdown commission out, which a second one from the teardown would reject, and
         // it restores the memory manager as it ends.
         await this._stopping?.catch(() => undefined)
+        this._followedManager?.removeRearrangeHandler(this.id)
+        this._followedManager = null
         this._montage = null as unknown as BiosignalMontage
         this._mutex = null
         await super.destroy()
@@ -664,6 +714,12 @@ export default class MontageService extends GenericService implements BiosignalM
             this._deferredSetup.input = { kind: 'mutex', props: inputProps }
             if (await this._setupIsDeferred()) {
                 return { success: true }
+            }
+            // A rearrange during the wait moved the stored input and posted its moves to the worker, so the worker
+            // is set up from the stored input: `inputProps` would put it back where the signals were.
+            const stored = this._deferredSetup.input
+            if (stored?.kind === 'mutex') {
+                inputProps = stored.props
             }
         }
         return this._commissionInputMutex(inputProps)

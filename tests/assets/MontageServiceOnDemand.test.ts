@@ -28,6 +28,9 @@ vi.mock('../../src/assets/biosignal/service/BiosignalMutex', () => ({
         static convertPropertiesForCoupling (props: unknown) {
             return props
         }
+        shiftInputPositions () {
+            return true
+        }
     },
 }))
 
@@ -79,10 +82,29 @@ const actions = (worker: FakeWorker) => worker.posted.map(m => m.action)
 describe('MontageService started on demand', () => {
     let modules: Record<string, unknown>
     let montage: any
-    const manager = { buffer: {} } as any
+    /** The memory manager, keeping the rearrange handlers it is given so a test can run a rearrange. */
+    let manager: any
+    /** Run a rearrange of the shared buffer that moves `[start, end)` by `delta`. */
+    const rearrange = (start: number, end: number, delta: number) => {
+        for (const handler of manager.handlers.values()) {
+            handler([{ start, end, delta }])
+        }
+    }
 
     beforeEach(() => {
         ;(GenericAsset as any).USED_IDS.clear()
+        const handlers = new Map<string, (moves: unknown[]) => void>()
+        manager = {
+            buffer: {},
+            getService: vi.fn(() => null),
+            handlers,
+            onRearrange: (handler: (moves: unknown[]) => void, subscriber: string) => {
+                handlers.set(subscriber, handler)
+            },
+            removeRearrangeHandler: (subscriber: string) => {
+                handlers.delete(subscriber)
+            },
+        }
         FakeWorker.instances.length = 0
         FakeWorker.unanswered.clear()
         modules = { eeg: {} }
@@ -118,7 +140,7 @@ describe('MontageService started on demand', () => {
     const setUp = async () => {
         const service = new MontageService(montage, manager)
         service.setupWorker()
-        await service.setupMontageWithInputMutex({ input: 'props' } as any)
+        await service.setupMontageWithInputMutex({ bufferStart: 500, input: 'props' } as any)
         service.setInterruptions(new Map([[1, 2]]))
         return service
     }
@@ -148,7 +170,7 @@ describe('MontageService started on demand', () => {
         expect(FakeWorker.instances).toHaveLength(1)
         const worker = FakeWorker.instances[0]
         expect(actions(worker)).toEqual(['setup-worker', 'setup-input-mutex', 'set-interruptions', 'get-signals'])
-        expect(worker.posted[1].input).toEqual({ input: 'props' })
+        expect(worker.posted[1].input).toEqual({ bufferStart: 500, input: 'props' })
         expect(response).toEqual({ signals: [], range: [0, 1] })
     })
 
@@ -446,5 +468,90 @@ describe('MontageService started on demand', () => {
         expect(registered).not.toHaveBeenCalled()
         await service.getSignals([0, 1])
         expect(registered).toHaveBeenCalledTimes(1)
+    })
+
+    describe('when a rearrange moves the recording\'s signals', () => {
+        // A montage that does not precache holds no allocation, so the memory manager does not move it. Its worker
+        // reads through the recording's region, and a stale position reads a region the rearrange has freed.
+        const setupInput = (worker: FakeWorker) => worker.posted.find(m => m.action === 'setup-input-mutex')?.input
+
+        it('starts a worker it had not started on the signals where they are now', async () => {
+            const service = await setUp()
+            rearrange(400, 900, -399)
+            await service.getSignals([0, 1])
+            expect(setupInput(FakeWorker.instances[0])).toEqual({ bufferStart: 101, input: 'props' })
+        })
+
+        it('moves the views of a running worker, and starts the next one on the moved signals', async () => {
+            const service = await setUp()
+            await service.getSignals([0, 1])
+            rearrange(400, 900, -399)
+            const move = FakeWorker.instances[0].posted.find(m => m.action === 'set-buffer-range')
+            expect(move?.moves).toEqual([{ start: 400, end: 900, delta: -399 }])
+            expect(move?.range).toBeUndefined()
+            await service.releaseWorker()
+            await service.getSignals([0, 1])
+            expect(setupInput(FakeWorker.instances[1])).toEqual({ bufferStart: 101, input: 'props' })
+        })
+
+        it('sets a kept worker up on the moved signals when the move came while a setup waited for a stop', async () => {
+            // A setup arriving during a stop cancels it and waits for it. The worker stays, and a setup from the
+            // properties the call was given would undo the moves the worker took during the wait.
+            const service = await setUp()
+            await service.getSignals([0, 1])
+            FakeWorker.unanswered.add('get-signals')
+            void service.getSignals([0, 1])
+            for (let i = 0; i < 5; i++) {
+                await Promise.resolve()
+            }
+            vi.useFakeTimers()
+            try {
+                const release = service.releaseWorker()
+                const setup = service.setupMontageWithInputMutex({ bufferStart: 500, input: 'props' } as any)
+                rearrange(400, 900, -399)
+                await vi.advanceTimersByTimeAsync(1500)
+                await setup
+                await release
+            } finally {
+                vi.useRealTimers()
+            }
+            expect(FakeWorker.instances).toHaveLength(1)
+            const worker = FakeWorker.instances[0]
+            expect(worker.terminated).toBe(false)
+            const setups = worker.posted.filter(m => m.action === 'setup-input-mutex')
+            expect(setups).toHaveLength(2)
+            expect(setups[1].input).toEqual({ bufferStart: 101, input: 'props' })
+            const moveAt = worker.posted.findIndex(m => m.action === 'set-buffer-range')
+            expect(moveAt).toBeGreaterThan(-1)
+            expect(moveAt).toBeLessThan(worker.posted.indexOf(setups[1]))
+        })
+
+        it('leaves its input alone when another region moves', async () => {
+            const service = await setUp()
+            rearrange(900, 1200, -300)
+            await service.getSignals([0, 1])
+            expect(setupInput(FakeWorker.instances[0])).toEqual({ bufferStart: 500, input: 'props' })
+        })
+
+        it('leaves a montage the manager holds to the manager', async () => {
+            // A managed service is given the moves with its own range; a second shift would move its views twice.
+            const service = await setUp()
+            await service.getSignals([0, 1])
+            manager.getService.mockReturnValue(service)
+            rearrange(400, 900, -399)
+            expect(actions(FakeWorker.instances[0])).not.toContain('set-buffer-range')
+        })
+
+        it('leaves the substitute out, which has no shared buffer to follow', () => {
+            const service = new MontageService(montage, manager, 'substitute')
+            expect(manager.handlers.has(service.id)).toBe(false)
+        })
+
+        it('stops following the manager when destroyed', async () => {
+            const service = await setUp()
+            expect(manager.handlers.has(service.id)).toBe(true)
+            await service.destroy()
+            expect(manager.handlers.has(service.id)).toBe(false)
+        })
     })
 })

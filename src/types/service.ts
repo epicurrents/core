@@ -222,6 +222,15 @@ export interface MemoryManager {
      */
     getService (id: string): AssetService | null
     /**
+     * Be told of every region move a rearrange of the buffer performs. A managed service is moved by the manager
+     * itself; this is for anything that holds views into, or positions of, a managed region without an allocation of
+     * its own, which the manager cannot reposition. Handlers run once the managed services have been repositioned. A
+     * subscriber has one handler, and a second call replaces it.
+     * @param handler - Called with every move of the rearrange, in 32-bit element indices.
+     * @param subscriber - Identifies the handler for {@link removeRearrangeHandler}.
+     */
+    onRearrange (handler: (moves: BufferRangeMove[]) => void, subscriber: string): void
+    /**
      * Remove the given loader, releasing its memory in the process.
      * @param services - Either the services to remove or their id's.
      * @return Promise that resolves after the memory has been released, returning true on success.
@@ -233,6 +242,11 @@ export interface MemoryManager {
      * @param ranges - Array of ranges to remove as [start, end].
      */
     removeFromBuffer (removeServices: boolean, ...ranges: number[][]): Promise<void>
+    /**
+     * Stop telling `subscriber` of rearranges; see {@link onRearrange}.
+     * @param subscriber - The subscriber the handler was registered with.
+     */
+    removeRearrangeHandler (subscriber: string): void
     /**
      * Unload every service this manager holds and release the shared buffer they were allocated
      * from, terminating the manager's worker.

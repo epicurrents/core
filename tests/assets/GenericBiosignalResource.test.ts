@@ -746,11 +746,49 @@ describe('GenericBiosignalResource', () => {
     })
 
     describe('setMemoryManager', () => {
+        /** A manager that keeps the rearrange handlers it is given, so a test can run a rearrange. */
+        const makeManager = () => {
+            const handlers = new Map<string, (moves: unknown[]) => void>()
+            return {
+                handlers,
+                onRearrange: vi.fn((handler: (moves: unknown[]) => void, subscriber: string) => {
+                    handlers.set(subscriber, handler)
+                }),
+                removeRearrangeHandler: vi.fn((subscriber: string) => {
+                    handlers.delete(subscriber)
+                }),
+            }
+        }
+
         it('should set the memory manager', () => {
             const resource = new TestBiosignalResource('Test', 'eeg')
-            const manager = { allocate: vi.fn() } as any
+            const manager = makeManager() as any
             resource.setMemoryManager(manager)
             expect((resource as any)._memoryManager).toBe(manager)
+        })
+
+        it('keeps the export properties on the signals when a rearrange moves them', () => {
+            // Montages set up after the move are given these properties, and stale ones read where the signals were.
+            const resource = new TestBiosignalResource('Test', 'eeg')
+            const manager = makeManager()
+            resource.setMemoryManager(manager as any)
+            const props = { buffer: null, bufferStart: 500, data: null, meta: { position: 1 } }
+            ;(resource as any)._mutexProps = props
+            manager.handlers.get(resource.id)!([{ start: 400, end: 900, delta: -399 }])
+            expect((resource as any)._mutexProps).toEqual({ ...props, bufferStart: 101 })
+            // A move of another region leaves them where they are.
+            manager.handlers.get(resource.id)!([{ start: 900, end: 1200, delta: -300 }])
+            expect((resource as any)._mutexProps.bufferStart).toBe(101)
+        })
+
+        it('stops following the manager it replaces', () => {
+            const resource = new TestBiosignalResource('Test', 'eeg')
+            const first = makeManager()
+            const second = makeManager()
+            resource.setMemoryManager(first as any)
+            resource.setMemoryManager(second as any)
+            expect(first.handlers.has(resource.id)).toBe(false)
+            expect(second.handlers.has(resource.id)).toBe(true)
         })
     })
 
@@ -962,7 +1000,10 @@ describe('GenericBiosignalResource', () => {
             const a = makeMontage('a')
             const b = makeMontage('b')
             ;(resource as any)._montages = [a, b]
-            const manager = { release: vi.fn(async () => { order.push('manager') }) }
+            const manager = {
+                release: vi.fn(async () => { order.push('manager') }),
+                removeRearrangeHandler: vi.fn(),
+            }
             ;(resource as any)._memoryManager = manager
             const service = { destroy: vi.fn().mockResolvedValue(undefined), id: 'service-r', unload: vi.fn() }
             ;(resource as any)._service = service
@@ -973,6 +1014,7 @@ describe('GenericBiosignalResource', () => {
             expect(b.destroy).toHaveBeenCalledTimes(1)
             expect(service.destroy).toHaveBeenCalledTimes(1)
             expect(resource.montages).toEqual([])
+            expect(manager.removeRearrangeHandler).toHaveBeenCalledWith(resource.id)
         })
 
         it('should destroy the remaining montages when one fails to shut down', async () => {

@@ -6,6 +6,7 @@
  */
 
 import { type SafeObject } from '#root/src/types/application'
+import { type BufferRangeMove, type MutexExportProperties } from 'asymmetric-io-mutex'
 import { Log } from 'scoped-event-log'
 import { type WorkerResponse, type WorkerMessage } from '../types'
 
@@ -106,6 +107,21 @@ export const returnFailure = (
         success: false,
         error: error,
     })
+}
+/**
+ * The export properties `props` describe after the buffer rearrange `moves`: a copy whose `bufferStart` follows the
+ * move of the region it lies in, or `props` itself when no move touches it. Every other position in the properties is
+ * relative to `bufferStart`, so it is the only one that moves.
+ * @param props - Export properties of a mutex in the rearranged buffer.
+ * @param moves - The region moves of the rearrange, in 32-bit element indices.
+ */
+export const shiftMutexProperties = (props: MutexExportProperties, moves: BufferRangeMove[]) => {
+    const start = props.bufferStart
+    const move = moves.find(m => start >= m.start && start < m.end)
+    if (!move?.delta) {
+        return props
+    }
+    return { ...props, bufferStart: start + move.delta }
 }
 /**
  * Synchronize the given settings with main application.

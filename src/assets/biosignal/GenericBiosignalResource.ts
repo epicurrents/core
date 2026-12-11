@@ -13,6 +13,7 @@ import {
     shouldDisplayChannel,
 } from '#util/signal'
 import { nullPromise } from '#util/general'
+import { shiftMutexProperties } from '#util/worker'
 import GenericResource from '#assets/GenericResource'
 import { INDEX_NOT_ASSIGNED } from '#util/constants'
 import type {
@@ -952,6 +953,7 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         this._filterChannelTypes = {}
         this._filters.bandreject.length = 0
         this._interruptions.clear()
+        this._memoryManager?.removeRearrangeHandler(this.id)
         this._memoryManager = null
         this._montages.length = 0
         this._mutexProps = null
@@ -1568,7 +1570,15 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     }
 
     setMemoryManager (manager: MemoryManager | null) {
+        this._memoryManager?.removeRearrangeHandler(this.id)
         this._memoryManager = manager
+        // The export properties are what every montage set up from now on reads the signals through, so they follow
+        // the region when a rearrange moves it; a montage set up from stale ones reads where the signals were.
+        manager?.onRearrange(moves => {
+            if (this._mutexProps) {
+                this._mutexProps = shiftMutexProperties(this._mutexProps, moves)
+            }
+        }, this.id)
     }
 
     async setNotchFilter (value: number | null, target?: string | number, scope: string = 'recording') {

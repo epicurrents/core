@@ -147,6 +147,12 @@ The `SETTINGS` singleton takes programmatic changes through `setSettingsValue`, 
 
 Nothing in the package calls `shutdown` on the manager except the failed-allocation path in `launch`. A host that tears an application down calls it; closing the document does the same job for free.
 
+### Following a rearrange
+
+Releasing a region has the manager's worker shift every later region down over it, and the manager then repositions each managed service with `setBufferRange`, passing every move so that input views coupled to another service's region follow too. That loop reaches only services holding an allocation. A montage that does not precache holds none, yet its worker reads its recording's signals through views into the recording's region, and the export properties a montage is set up from are positions in that region as well. Left where they were, they read memory the rearrange has freed and the montage comes up empty. Whether that happens depends on order: it takes a recording set up while an older one still lies below it, which is what preparing the next recording in the background while the current one is shown produces.
+
+So the manager tells subscribers of the moves once the managed services are repositioned (`MemoryManager.onRearrange`). `GenericBiosignalResource.setMemoryManager` subscribes the resource, which shifts its `_mutexProps` for montages set up afterwards. `MontageService` subscribes unless it runs on the substitute: it shifts the input it keeps for its next worker and its main-thread coupled mutex, and posts the moves to a running worker as a `set-buffer-range` carrying no range. A montage the manager holds is skipped, since it had the moves with its own range already. `shiftMutexProperties` moves a set of export properties, whose positions are all relative to `bufferStart`. The EEG trend service follows its recording's moves through the reader service's `bufferRange` property change instead, which predates this.
+
 ### Leaving the document
 
 `EpicurrentsApp.unloadNeedsConfirmation` answers whether leaving the document would cost the user anything. Two conditions make it true, and either is enough.
