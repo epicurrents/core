@@ -546,6 +546,10 @@ export default abstract class GenericService extends GenericAsset implements Ass
         })
     }
 
+    awaitBufferSetup () {
+        return this._isBufferReady()
+    }
+
     async awaitAction (action: string): Promise<unknown> {
         const actionWaiters = this._waiters.get(action)
         if (!actionWaiters) {
@@ -697,6 +701,13 @@ export default abstract class GenericService extends GenericAsset implements Ass
     ): Promise<MutexExportProperties|null> {
         if (!this._manager) {
             Log.error(`Cannot initialize buffer, memory manager has not been set up.`, SCOPE)
+            return null
+        }
+        // A rearrange under way may be moving this service's range. The range is read once it is done, and the
+        // commission posted without yielding again, so the worker lays its views out where the range is.
+        await this._manager.whenSettled()
+        if (!this._manager) {
+            Log.error(`Cannot initialize buffer, the service was shut down while the manager rearranged.`, SCOPE)
             return null
         }
         if (!this._memoryRange) {

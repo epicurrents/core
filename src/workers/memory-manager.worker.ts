@@ -10,6 +10,8 @@ import { Log } from 'scoped-event-log'
 import { BaseWorker } from './base.worker'
 
 const SCOPE = 'MemoryManagerWorker'
+/** Default for how long a rearrange waits for the regions it moves to be released, in milliseconds. */
+const DRAIN_TIMEOUT = 3000
 
 export class MemoryManagerWorker extends BaseWorker {
     protected _buffer = null as SharedArrayBuffer | null
@@ -28,23 +30,37 @@ export class MemoryManagerWorker extends BaseWorker {
     /**
      * Remove the given index ranges from buffer and rearrange the remaining elements to fill the empty spaces.
      * This method will update the new index values to `rearrange` member in-place.
+     *
+     * The buffer seqlock is taken first, which stops every mutex in the buffer from taking a lock of its own, and each
+     * region about to move is then waited on until the locks already held on it are released. Only a region nobody is
+     * reading or writing is copied, so no lock cell is copied while held and no write lands where a region used to be.
+     * On success the buffer seqlock is **left held**: the views into the moved regions still point at where they were,
+     * and whoever commissioned the rearrange releases the lock once they have been repositioned. On failure it is
+     * released here and nothing has moved.
      * @param remove - The index ranges to remove.
      * @param rearrange - The elements to rearrange.
+     * @param drainTimeout - Longest to wait for the regions to be released, in milliseconds.
      * @returns success (true/false)
      */
-    protected _removeAndRearrange (remove: number[][], rearrange: { id: string, range: number[] }[]): boolean {
+    protected _removeAndRearrange (
+        remove: number[][],
+        rearrange: { id: string, range: number[] }[],
+        drainTimeout = DRAIN_TIMEOUT,
+    ): boolean {
         if (!this._buffer || !this._view) {
             Log.error('Cannot remove and rearrange buffer when the buffer is not set.', SCOPE)
             return false
         }
         if (!rearrange.length) {
-            // Validate before taking the master lock — an early return after the lock is
+            // Validate before taking the buffer seqlock — an early return after the lock is
             // acquired would leave it permanently held.
             Log.error('release-and-rearrange did not contain any elements to rearrange.', SCOPE)
             return false
         }
-        // The master array lock must be zero (off).
-        if (Atomics.compareExchange(this._view, 0, 0, 1) !== 0) {
+        // The buffer seqlock is odd while held. Adding one takes it, and adding one again releases it at a value it
+        // did not have before, which is how a reader working without a lock tells that the buffer was rearranged.
+        const sequence = Atomics.load(this._view, 0)
+        if ((sequence & 1) === 1 || Atomics.compareExchange(this._view, 0, sequence, sequence + 1) !== sequence) {
             Log.error('Encountered a locked master buffer when trying to remove and rearrange.', SCOPE)
             return false
         }
@@ -69,12 +85,10 @@ export class MemoryManagerWorker extends BaseWorker {
                 i--
             }
         }
-        // Shift every retained range down by the total size of the removed regions before it.
-        // Retained ranges are processed in ascending start order, so each leftward copy lands in
-        // space that is already vacated (removed, or previously shifted out of), and no source
-        // region is clobbered before it has been copied. The shift amount must accumulate over
-        // ALL removed regions preceding the range — shifting by only the nearest removed region's
-        // size would leave the recorded range diverged from where the bytes were actually copied.
+        // Every retained range shifts down by the total size of the removed regions before it. The shift amount
+        // must accumulate over ALL removed regions preceding the range — shifting by only the nearest removed
+        // region's size would leave the recorded range diverged from where the bytes were actually copied.
+        const shifts = [] as number[]
         let removedBefore = 0
         let removeIdx = 0
         for (const toRetain of rearrange) {
@@ -82,23 +96,55 @@ export class MemoryManagerWorker extends BaseWorker {
                 removedBefore += remove[removeIdx][1] - remove[removeIdx][0]
                 removeIdx++
             }
-            if (removedBefore > 0) {
-                this._view.set(
-                    this._view.subarray(toRetain.range[0], toRetain.range[1]),
-                    toRetain.range[0] - removedBefore
-                )
-                toRetain.range[0] -= removedBefore
-                toRetain.range[1] -= removedBefore
+            shifts.push(removedBefore)
+        }
+        // The lock cell of a region is its first element. No new lock is taken on it while the buffer seqlock is
+        // held, so a cell that has reached zero stays there.
+        const deadline = Date.now() + drainTimeout
+        for (let i=0; i<rearrange.length; i++) {
+            if (!shifts[i]) {
+                continue
+            }
+            const lockCell = rearrange[i].range[0]
+            let held = Atomics.load(this._view, lockCell)
+            while (held !== 0) {
+                const remaining = deadline - Date.now()
+                if (remaining <= 0) {
+                    Log.warn(
+                        `The region at ${lockCell} was not released in ${drainTimeout} ms; nothing was rearranged.`,
+                    SCOPE)
+                    this._releaseSeqlock()
+                    return false
+                }
+                Atomics.wait(this._view, lockCell, held, remaining)
+                held = Atomics.load(this._view, lockCell)
             }
         }
-        if (Atomics.compareExchange(this._view, 0, 1, 0) !== 1) {
-            // This is really just here to catch possible bugs in buffer management.
-            Log.warn('Master buffer was not in locked state at the end of release-and-rearrange.', SCOPE)
+        // Retained ranges are processed in ascending start order, so each leftward copy lands in space that is
+        // already vacated (removed, or previously shifted out of), and no source region is clobbered before it
+        // has been copied.
+        for (let i=0; i<rearrange.length; i++) {
+            if (!shifts[i]) {
+                continue
+            }
+            const range = rearrange[i].range
+            this._view.set(this._view.subarray(range[0], range[1]), range[0] - shifts[i])
+            range[0] -= shifts[i]
+            range[1] -= shifts[i]
         }
-        // Wake any thread parked in `Atomics.wait` on the master lock — without the notify a
-        // waiter sleeps its full timeout even though the lock cleared immediately.
-        Atomics.notify(this._view, 0)
         return true
+    }
+
+    /**
+     * Release the buffer seqlock and wake every thread parked on it — without the notify a waiter sleeps its full
+     * timeout even though the lock cleared immediately.
+     */
+    protected _releaseSeqlock () {
+        if (!this._view) {
+            return
+        }
+        Atomics.add(this._view, 0, 1)
+        Atomics.notify(this._view, 0)
     }
 
     async releaseAndRearrange (msgData: WorkerMessage['data']) {
@@ -107,12 +153,25 @@ export class MemoryManagerWorker extends BaseWorker {
             {
                 rearrange: 'Array',
                 release: 'Array',
+                timeout: 'Number?',
             }
         )
         if (!data) {
             return this._failure(msgData)
         }
-        if (this._removeAndRearrange(data.release, data.rearrange)) {
+        const sequence = this._view ? Atomics.load(this._view, 0) : 0
+        let rearranged = false
+        try {
+            rearranged = this._removeAndRearrange(data.release, data.rearrange, data.timeout)
+        } catch (e) {
+            // A range outside the buffer, for one. The buffer seqlock must not outlive the attempt: held, it stops
+            // every mutex in the buffer for good.
+            Log.error(`Remove and rearrange threw: ${(e as Error)?.message ?? e}.`, SCOPE)
+            if (this._view && Atomics.load(this._view, 0) === sequence + 1) {
+                this._releaseSeqlock()
+            }
+        }
+        if (rearranged) {
             return this._success(msgData, { result: { rearrange: data.rearrange } })
         } else {
             return this._failure(msgData, `Remove and rearrange action failed.`)

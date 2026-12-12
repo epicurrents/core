@@ -341,3 +341,67 @@ describe('A part derived from raw signals the caller supplies', () => {
         expect(part.signals[0].data[0]).toBe(1000 + 2*SR)
     })
 })
+
+// The memory manager moves the region a montage reads when a region below it is released. The buffer seqlock is
+// odd while it does and differs once it has, and the views the montage holds are the ones from before
+// until its worker has been told of the move.
+describe('A rearrange of the buffer during a read', () => {
+    const seqlock = (writer: BiosignalMutex) => new Int32Array(writer.writeLockBuffer as SharedArrayBuffer, 0, 1)
+
+    test('couples the reading side to the buffer seqlock', async () => {
+        const { writer, processor } = await buildPair()
+        const consumer = (processor as unknown as { _mutex: BiosignalMutex })._mutex
+        expect(writer.propertiesForCoupling.seqlockPosition).toBe(0)
+        expect(consumer.seqlockValue(BiosignalMutex.MUTEX_SCOPE.INPUT)).toBe(0)
+        Atomics.add(seqlock(writer), 0, 2)
+        expect(consumer.seqlockValue(BiosignalMutex.MUTEX_SCOPE.INPUT)).toBe(2)
+    })
+    test('discards the read while the rearrange is under way', async () => {
+        const { writer, processor } = await buildPair()
+        Atomics.add(seqlock(writer), 0, 1)
+        const part = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        expect(part.start).toBe(5)
+        expect(part.end).toBe(10)
+        expect(part.signals[0].data.length).toBe(0)
+    })
+    test('discards the read when the rearrange lands during the copy', async () => {
+        const { writer, processor } = await buildPair()
+        const hooks = processor as unknown as Hooks
+        const copy = hooks._copyInput.bind(processor)
+        hooks._copyInput = (...args: unknown[]) => {
+            const input = copy(...args)
+            Atomics.add(seqlock(writer), 0, 2)
+            return input
+        }
+        const part = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        expect(part.start).toBe(5)
+        expect(part.signals[0].data.length).toBe(0)
+    })
+    test('derives the read once the rearrange is done', async () => {
+        const { writer, processor } = await buildPair()
+        Atomics.add(seqlock(writer), 0, 2)
+        const part = await processor.calculateSignalsForPart(5, 10, false) as SignalCachePart
+        expect(part.signals[0].data.length).toBe(5*SR)
+        expect(part.signals[0].data[0]).toBe(5*SR)
+    })
+    test('reads a buffer of its own, which has no buffer seqlock, as before', async () => {
+        const sab = new SharedArrayBuffer(4096*4)
+        const writer = new BiosignalMutex()
+        await writer.initSignalBuffers(
+            { start: 0, end: 0, signals: [{ data: new Float32Array(), samplingRate: SR }] },
+            DATA_LENGTH,
+            sab,
+            0
+        )
+        expect(writer.propertiesForCoupling.seqlockPosition).toBeNull()
+        expect(writer.seqlockValue(BiosignalMutex.MUTEX_SCOPE.OUTPUT)).toBeNull()
+        // The first element is the mutex's own lock here, and a reader holding it is not a rearrange.
+        expect(await writer.lock(BiosignalMutex.MUTEX_SCOPE.OUTPUT, BiosignalMutex.OPERATION_MODE.READ)).toBe(true)
+        expect(new Int32Array(sab)[0]).toBe(1)
+        writer.unlock(BiosignalMutex.MUTEX_SCOPE.OUTPUT, BiosignalMutex.OPERATION_MODE.READ)
+        await writer.insertSignals({
+            start: 0, end: 1, signals: [{ data: new Float32Array(SR).fill(3), samplingRate: SR }],
+        })
+        expect((await writer.asCachePart()).signals[0].data[0]).toBe(3)
+    })
+})

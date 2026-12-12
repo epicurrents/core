@@ -781,6 +781,24 @@ describe('GenericBiosignalResource', () => {
             expect((resource as any)._mutexProps.bufferStart).toBe(101)
         })
 
+        it('has the manager wait for what a subclass repositions on a rearrange', async () => {
+            // The manager holds the buffer seqlock until the handler's promise settles.
+            class Following extends TestBiosignalResource {
+                followed: unknown[] = []
+                protected _followRearrange (moves: unknown[]) {
+                    this.followed.push(moves)
+                    return Promise.resolve('repositioned')
+                }
+            }
+            const resource = new Following('Test', 'eeg')
+            const manager = makeManager()
+            resource.setMemoryManager(manager as any)
+            const moves = [{ start: 400, end: 900, delta: -399 }]
+            const result = (manager.handlers.get(resource.id) as (moves: unknown[]) => unknown)(moves)
+            expect(resource.followed).toEqual([moves])
+            expect(await result).toBe('repositioned')
+        })
+
         it('stops following the manager it replaces', () => {
             const resource = new TestBiosignalResource('Test', 'eeg')
             const first = makeManager()

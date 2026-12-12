@@ -56,7 +56,7 @@ import type {
 } from '#types/service'
 import type { StudyContext } from '#types/study'
 import Log from 'scoped-event-log'
-import type { MutexExportProperties } from 'asymmetric-io-mutex'
+import type { BufferRangeMove, MutexExportProperties } from 'asymmetric-io-mutex'
 
 /**
  * Configuration schema for the biosignal resources.
@@ -659,6 +659,17 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             sampleCount: s.sampleCount,
             samplingRate: s.samplingRate,
         }))
+    }
+
+    /**
+     * Pass a rearrange of the shared buffer on to whatever of this resource reads the recording's region through
+     * views of its own and holds no allocation, which the memory manager cannot reposition. The manager holds the
+     * buffer seqlock until the returned promise settles, so views repositioned by then are in place
+     * before anything reads again. The base resource has nothing of the kind.
+     * @param _moves - The region moves of the rearrange, in 32-bit element indices.
+     */
+    protected _followRearrange (_moves: BufferRangeMove[]): void | Promise<unknown> {
+        return
     }
 
     /**
@@ -1578,6 +1589,7 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             if (this._mutexProps) {
                 this._mutexProps = shiftMutexProperties(this._mutexProps, moves)
             }
+            return this._followRearrange(moves)
         }, this.id)
     }
 

@@ -33,6 +33,7 @@ vi.mock('asymmetric-io-mutex', () => {
         static UNASSIGNED_VALUE = -2
         static MUTEX_SCOPE = { INPUT: 'input', OUTPUT: 'output' }
         static OPERATION_MODE = { READ: 'read', WRITE: 'write' }
+        static isSeqlockHeld(value: number | null) { return value !== null && (value & 1) === 1 }
         _inputDataViews: any[] = []
         _inputDataFields: any[] = []
         _outputData: any = null
@@ -42,6 +43,7 @@ vi.mock('asymmetric-io-mutex', () => {
         constructor(..._args: any[]) {}
         executeWithLock(_scope: any, _mode: any, fn: any) { return fn() }
         initialize() {}
+        setSeqlockPosition() { return true }
         setDataArrays() {}
         setDataFieldValue() {}
         setData() {}
@@ -65,10 +67,9 @@ import BiosignalMutex from '../../src/assets/biosignal/service/BiosignalMutex'
 
 describe('BiosignalMutex', () => {
     describe('static properties', () => {
-        it('should have master lock constants', () => {
-            expect(BiosignalMutex.MASTER_LOCK_POS).toBe(0)
-            expect(BiosignalMutex.MASTER_LOCK_TIMEOUT).toBe(5000)
-            expect(BiosignalMutex.MASTER_LOCK_VALUE).toBe(1)
+        it('should have buffer seqlock constants', () => {
+            expect(BiosignalMutex.SEQLOCK_POS).toBe(0)
+            expect(BiosignalMutex.SEQLOCK_TIMEOUT).toBe(5000)
         })
 
         it('should have range meta field constants', () => {
@@ -196,7 +197,7 @@ describe('BiosignalMutex', () => {
             ).resolves.toBe(false)
         })
 
-        it('reports failure when the master buffer lock does not come free', async () => {
+        it('reports failure when the buffer seqlock does not come free', async () => {
             const mutex = new BiosignalMutex()
             vi.spyOn(mutex as unknown as { _awaitBufferLock: () => boolean }, '_awaitBufferLock')
                 .mockReturnValue(false)

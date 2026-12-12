@@ -315,9 +315,13 @@ export default class MontageService extends GenericService implements BiosignalM
      * recording's region, and a montage that does not precache holds no allocation, so the manager does not reposition
      * it. Unfollowed, the worker running now and the input stored for the next one both keep pointing at where the
      * region was, and the montage comes up empty once the region is freed.
+     *
+     * The manager holds the buffer seqlock until the returned promise settles, so the worker has the
+     * moves before anything reads again.
      * @param moves - The region moves of the rearrange.
+     * @returns Promise that resolves once a running worker has taken the moves; it never rejects.
      */
-    private _followRearrange (moves: BufferRangeMove[]) {
+    private async _followRearrange (moves: BufferRangeMove[]) {
         // A managed service has had the moves with its own range already.
         if (this._followedManager?.getService(this.id)) {
             return
@@ -332,19 +336,23 @@ export default class MontageService extends GenericService implements BiosignalM
         if (!this._worker) {
             return
         }
-        this._commissionWorker(
-            'set-buffer-range',
-            new Map<string, unknown>([['moves', moves]]),
-        ).promise.catch((e: unknown) => {
-            // A worker shutting down may reject it, and the next one is set up from the shifted input. A worker that
-            // stays reads from where the signals were.
+        try {
+            await this._commissionWorker(
+                'set-buffer-range',
+                new Map<string, unknown>([['moves', moves]]),
+            ).promise
+        } catch (e: unknown) {
+            // A worker shutting down may reject it, and the next one is set up from the shifted input.
             const reason = `Montage '${this.name}' did not take a buffer move: ${(e as Error)?.message ?? e}.`
             if (this._stopping) {
                 Log.debug(reason, SCOPE)
-            } else {
-                Log.warn(reason, SCOPE)
+                return
             }
-        })
+            Log.warn(reason, SCOPE)
+            // A worker that stays reads from where the signals were. One started on demand is stopped, and its
+            // successor set up from the shifted input.
+            void this._stop().catch(() => undefined)
+        }
     }
 
     /**

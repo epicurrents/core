@@ -2431,7 +2431,7 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
         // immediately — racing them against a half-initialised mutex produces reads of unseeded
         // fields.
         if (!await this._mutex.initSignalBuffers(cacheProps, dataLength, buffer, bufferStart)) {
-            // Initialisation bails out when the master buffer lock does not come free within its
+            // Initialisation bails out when the buffer seqlock does not come free within its
             // timeout — the memory manager holding it through a rearrange is enough. Reporting
             // readiness anyway hands the service coupling properties for a mutex with no buffers
             // behind them, and every later read serves from it. The shell is discarded as well as

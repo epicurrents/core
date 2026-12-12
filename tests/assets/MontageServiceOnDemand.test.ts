@@ -40,6 +40,8 @@ const { FakeWorker } = vi.hoisted(() => {
         static instances: FakeWorker[] = []
         /** Actions a worker takes and never answers. */
         static unanswered = new Set<string>()
+        /** Actions a worker answers with a failure. */
+        static failing = new Set<string>()
         listeners: ((event: { data: unknown }) => void)[] = []
         onerror: unknown = null
         onmessageerror: unknown = null
@@ -56,7 +58,8 @@ const { FakeWorker } = vi.hoisted(() => {
             if (message.rn === undefined || FakeWorker.unanswered.has(message.action)) {
                 return
             }
-            const reply = { action: message.action, rn: message.rn, success: true, range: [0, 1], signals: [] }
+            const success = !FakeWorker.failing.has(message.action)
+            const reply = { action: message.action, rn: message.rn, success, range: [0, 1], signals: [] }
             setTimeout(() => {
                 for (const listener of this.listeners) {
                     listener({ data: reply })
@@ -86,9 +89,12 @@ describe('MontageService started on demand', () => {
     let manager: any
     /** Run a rearrange of the shared buffer that moves `[start, end)` by `delta`. */
     const rearrange = (start: number, end: number, delta: number) => {
+        const followed = [] as unknown[]
         for (const handler of manager.handlers.values()) {
-            handler([{ start, end, delta }])
+            followed.push(handler([{ start, end, delta }]))
         }
+        // What the manager waits for before it releases the buffer seqlock.
+        return Promise.all(followed)
     }
 
     beforeEach(() => {
@@ -107,6 +113,7 @@ describe('MontageService started on demand', () => {
         }
         FakeWorker.instances.length = 0
         FakeWorker.unanswered.clear()
+        FakeWorker.failing.clear()
         modules = { eeg: {} }
         const eventBus = {
             addScopedEventListener: vi.fn(() => () => undefined),
@@ -524,6 +531,40 @@ describe('MontageService started on demand', () => {
             const moveAt = worker.posted.findIndex(m => m.action === 'set-buffer-range')
             expect(moveAt).toBeGreaterThan(-1)
             expect(moveAt).toBeLessThan(worker.posted.indexOf(setups[1]))
+        })
+
+        it('keeps the manager waiting until a running worker has taken the moves', async () => {
+            const service = await setUp()
+            await service.getSignals([0, 1])
+            let followed = false
+            const following = rearrange(400, 900, -399).then(() => {
+                followed = true
+            })
+            for (let i = 0; i < 5; i++) {
+                await Promise.resolve()
+            }
+            // The worker has the moves and has not answered yet.
+            expect(actions(FakeWorker.instances[0])).toContain('set-buffer-range')
+            expect(followed).toBe(false)
+            await following
+            expect(followed).toBe(true)
+        })
+
+        it('keeps the manager waiting for nothing when no worker is running', async () => {
+            await setUp()
+            await rearrange(400, 900, -399)
+            expect(FakeWorker.instances).toHaveLength(0)
+        })
+
+        it('stops a worker that did not take the moves, and starts the next on the moved signals', async () => {
+            const service = await setUp()
+            await service.getSignals([0, 1])
+            FakeWorker.failing.add('set-buffer-range')
+            await rearrange(400, 900, -399)
+            await vi.waitFor(() => expect(FakeWorker.instances[0].terminated).toBe(true))
+            FakeWorker.failing.clear()
+            await service.getSignals([0, 1])
+            expect(setupInput(FakeWorker.instances[1])).toEqual({ bufferStart: 101, input: 'props' })
         })
 
         it('leaves its input alone when another region moves', async () => {

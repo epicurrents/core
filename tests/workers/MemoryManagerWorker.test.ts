@@ -84,3 +84,26 @@ describe('MemoryManagerWorker shutdown', () => {
         expect(posted[1]).toMatchObject({ action: 'release-and-rearrange', rn: 2, success: false })
     })
 })
+
+describe('MemoryManagerWorker rearrange', () => {
+    beforeEach(() => {
+        events = []
+        posted = []
+    })
+
+    it('releases the buffer seqlock when the rearrange throws', async () => {
+        const worker = buildWorker()
+        const view = (worker as unknown as { _view: Int32Array })._view
+        // The region lies outside the buffer, and waiting on its lock cell throws once the buffer seqlock is taken.
+        await worker.handleMessage({
+            data: {
+                action: 'release-and-rearrange',
+                rn: 1,
+                release: [[4, 10]],
+                rearrange: [{ id: 'b', range: [50, 60] }],
+            },
+        } as unknown as WorkerMessage)
+        expect(posted[0]).toMatchObject({ action: 'release-and-rearrange', rn: 1, success: false })
+        expect(view[0]).toBe(2)
+    })
+})

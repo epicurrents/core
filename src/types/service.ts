@@ -51,6 +51,13 @@ export interface AssetService extends BaseAsset {
      */
     addActionWatcher (action: string, handler: ActionWatcher['handler'], caller?: string): void
     /**
+     * Wait for a setup or reposition of this service's buffer views that is under way in its worker. The memory
+     * manager calls this before rearranging the buffer, so that it does not move a region while a worker is laying
+     * its views out over it.
+     * @returns Promise that resolves with false if the operation waited for failed, true otherwise.
+     */
+    awaitBufferSetup (): Promise<boolean>
+    /**
      * Await for the given action to complete and get the result.
      * @param action - Name of the action.
      * @returns Promise that resolves with the action result or undefined, if action is not underway.
@@ -224,12 +231,16 @@ export interface MemoryManager {
     /**
      * Be told of every region move a rearrange of the buffer performs. A managed service is moved by the manager
      * itself; this is for anything that holds views into, or positions of, a managed region without an allocation of
-     * its own, which the manager cannot reposition. Handlers run once the managed services have been repositioned. A
-     * subscriber has one handler, and a second call replaces it.
+     * its own, which the manager cannot reposition. A subscriber has one handler, and a second call replaces it.
+     *
+     * The buffer seqlock is held while the handlers run, alongside the repositioning of the managed
+     * services, and is released when all of them have settled. A handler that passes the moves on to a worker
+     * returns a promise that settles when the worker has taken them; reading resumes on the lock's release, and
+     * views repositioned later than that read from where the region was.
      * @param handler - Called with every move of the rearrange, in 32-bit element indices.
      * @param subscriber - Identifies the handler for {@link removeRearrangeHandler}.
      */
-    onRearrange (handler: (moves: BufferRangeMove[]) => void, subscriber: string): void
+    onRearrange (handler: (moves: BufferRangeMove[]) => void | Promise<unknown>, subscriber: string): void
     /**
      * Remove the given loader, releasing its memory in the process.
      * @param services - Either the services to remove or their id's.
@@ -237,7 +248,8 @@ export interface MemoryManager {
      */
     release (...services: (AssetService | string)[]): Promise<ReleaseAssetResponse>
     /**
-     * Remove the given ranges from the manager's buffer.
+     * Unload the services using the given ranges, if asked to, and close every gap between the regions of the
+     * managed services. The gaps are found from the managed regions themselves, not from `ranges`.
      * @param unloadServices - Should the services using the given ranges be unloaded and removed.
      * @param ranges - Array of ranges to remove as [start, end].
      */
@@ -247,6 +259,11 @@ export interface MemoryManager {
      * @param subscriber - The subscriber the handler was registered with.
      */
     removeRearrangeHandler (subscriber: string): void
+    /**
+     * Wait until no rearrange of the buffer is running or waiting to run. A service awaits this before it has its
+     * worker lay views out over its range, and reads the range only afterwards: a rearrange may have moved it.
+     */
+    whenSettled (): Promise<void>
     /**
      * Unload every service this manager holds and release the shared buffer they were allocated
      * from, terminating the manager's worker.
@@ -268,9 +285,16 @@ export interface MemoryManager {
  * Commission types for a memory manager worker with the action name as key and property types as value.
  */
 export type MemoryManagerWorkerCommission = {
+    /**
+     * Shift the `rearrange` regions down over the `release` ranges. The worker takes the buffer seqlock
+     * and, when it answers with success, leaves it held for the commissioner to release once every view into a
+     * moved region has been repositioned.
+     */
     'release-and-rearrange': WorkerMessage['data'] & {
         rearrange: { id: string, range: number[] }[]
         release: number[][]
+        /** Longest to wait for locks on the regions to be released, in milliseconds. */
+        timeout?: number
     }
     'set-buffer': WorkerMessage['data'] & {
         buffer: SharedArrayBuffer

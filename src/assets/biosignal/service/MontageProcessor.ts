@@ -629,13 +629,16 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
             // reader-preference, and holding the input read lock across a read starves the
             // reader's write lock during block loads (surfacing as `Maximum retries of locking
             // operation reached` aborts mid-slide when reads arrive back to back).
+            // The buffer seqlock brackets the copy the same way: it is odd while the memory manager
+            // rearranges the buffer and differs after it has, and the views read here are the ones from before.
+            const layoutAtEntry = mutex.seqlockValue(IOMutex.MUTEX_SCOPE.INPUT)
             const epochAtEntry = mutex.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT)
             const inputRangeStart = mutex.inputRangeStartSync()
             const inputRangeEnd = mutex.inputRangeEndSync()
             const signals = mutex.inputSignalsSync()
             const firsts = mutex.inputSignalUpdatedStartsSync() ?? undefined
             if (
-                epochAtEntry === null || epochAtEntry % 2 !== 0 ||
+                epochAtEntry === null || epochAtEntry % 2 !== 0 || IOMutex.isSeqlockHeld(layoutAtEntry) ||
                 inputRangeStart === null || inputRangeEnd === null || !signals ||
                 this._readsOutsideData(start, end, inputRangeStart, inputRangeEnd, signals, firsts, config)
             ) {
@@ -643,7 +646,9 @@ export default class MontageProcessor extends GenericSignalReader implements Sig
                 derived = this._emptyPartFor(start, end)
             } else {
                 const input = this._copyInput(start, end, inputRangeStart, inputRangeEnd, signals, config, firsts)
-                derived = mutex.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) === epochAtEntry
+                const stable = mutex.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) === epochAtEntry
+                               && mutex.seqlockValue(IOMutex.MUTEX_SCOPE.INPUT) === layoutAtEntry
+                derived = stable
                           ? this._derivePartFromInput(start, end, inputRangeStart, inputRangeEnd, input, config)
                           : this._emptyPartFor(start, end)
             }

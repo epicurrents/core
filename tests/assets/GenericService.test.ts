@@ -586,4 +586,49 @@ describe('GenericService', () => {
             expect(Log.error).not.toHaveBeenCalled()
         })
     })
+
+    describe('buffer setup and a rearrange of the shared buffer', () => {
+        const makeManaged = () => {
+            let settle = () => {}
+            const settled = new Promise<void>(resolve => {
+                settle = resolve
+            })
+            const worker = { postMessage: vi.fn(), addEventListener: vi.fn(), terminate: vi.fn() }
+            const manager = { buffer: new SharedArrayBuffer(16), whenSettled: vi.fn(() => settled) }
+            const service = new TestService('Test', worker as any, false, manager)
+            ;(service as any)._memoryRange = { start: 500, end: 900 }
+            return { manager, service, settle, worker }
+        }
+
+        it('lays its views out only once the manager has settled, where its range is then', async () => {
+            // A rearrange under way when the setup is asked for moves the range; views laid out at the range
+            // from before it would cover a region that now belongs to another service.
+            const { service, settle, worker } = makeManaged()
+            void service.setupMutex()
+            await Promise.resolve()
+            expect(worker.postMessage).not.toHaveBeenCalled()
+            ;(service as any)._memoryRange = { start: 101, end: 501 }
+            settle()
+            await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalled())
+            const posted = worker.postMessage.mock.calls[0][0]
+            expect(posted.action).toBe('setup-cache')
+            expect(posted.range).toEqual({ start: 101, end: 501 })
+        })
+
+        it('reports a setup under way to whoever waits for the buffer', async () => {
+            const { service, settle } = makeManaged()
+            expect(await service.awaitBufferSetup()).toBe(true)
+            settle()
+            void service.setupMutex()
+            await vi.waitFor(() => expect((service as any)._waiters.has('setup-cache')).toBe(true))
+            let ready: boolean | null = null
+            void service.awaitBufferSetup().then(result => {
+                ready = result
+            })
+            await Promise.resolve()
+            expect(ready).toBeNull()
+            ;(service as any)._notifyWaiters('setup-cache', true)
+            await vi.waitFor(() => expect(ready).toBe(true))
+        })
+    })
 })

@@ -475,17 +475,26 @@ export default class TrendProcessor {
         let cacheEnd: number
         /** Window epoch at read time on the SAB path; null on the plain-cache path. */
         let epochAtEntry: number | null = null
+        /** Seqlock of the buffer at read time on the SAB path; null where there is none. */
+        let layoutAtEntry: number | null = null
         const mutexCache = this._inputCache instanceof BiosignalMutex ? this._inputCache : null
         if (mutexCache) {
             // Optimistic, lock-free read (mirrors the montage processor): read the window epoch,
             // consume the live views, and re-check the epoch after the last consumer below. No
             // lock is taken — holding the reader-preference read lock across a derivation would
             // starve the reader's block-load writes.
+            // The buffer seqlock brackets the read as well: it is odd while the memory manager rearranges the buffer
+            // and differs after it has, and the views consumed below are the ones from before.
+            layoutAtEntry = mutexCache.seqlockValue(IOMutex.MUTEX_SCOPE.INPUT)
             epochAtEntry = mutexCache.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT)
             const rangeStart = mutexCache.inputRangeStartSync()
             const signals = mutexCache.inputSignalsSync()
-            if (epochAtEntry === null || epochAtEntry % 2 !== 0 || rangeStart === null || !signals) {
-                // Window metadata is mid-mutation (or not bound yet); the epoch is computed once it settles.
+            if (
+                epochAtEntry === null || epochAtEntry % 2 !== 0 || IOMutex.isSeqlockHeld(layoutAtEntry) ||
+                rangeStart === null || !signals
+            ) {
+                // Window metadata is mid-mutation (or not bound yet), or the buffer is being rearranged; the
+                // epoch is computed once it settles.
                 return EPOCH_UNAVAILABLE
             }
             allSignals = signals
@@ -524,9 +533,9 @@ export default class TrendProcessor {
             const result = await this._computePdbsiEpoch(
                 name, trendProps, allSignals, cacheStart, cacheEnd, dataStart, dataEnd
             )
-            if (mutexCache && mutexCache.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) !== epochAtEntry) {
-                // The reader mutated the window mid-derivation; discard rather than post values
-                // computed from torn samples.
+            if (mutexCache && this._inputMovedSince(mutexCache, epochAtEntry, layoutAtEntry)) {
+                // The reader mutated the window mid-derivation, or the buffer was rearranged; discard rather
+                // than post values computed from torn samples.
                 return EPOCH_UNAVAILABLE
             }
             return result
@@ -566,8 +575,9 @@ export default class TrendProcessor {
         }
         // The last consumer of the live signal views is above — validate the optimistic read
         // before trusting anything derived from them. A mismatch means the reader mutated the
-        // window mid-derivation; discard and compute the epoch again once the window settles.
-        if (mutexCache && mutexCache.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) !== epochAtEntry) {
+        // window mid-derivation, or the buffer was rearranged under the views; discard and compute
+        // the epoch again once the window settles.
+        if (mutexCache && this._inputMovedSince(mutexCache, epochAtEntry, layoutAtEntry)) {
             return EPOCH_UNAVAILABLE
         }
         // Taken from the input channel rather than inferred from the slice length. `_combineChannels`
@@ -715,6 +725,18 @@ export default class TrendProcessor {
             total += duration
         }
         return total
+    }
+
+    /**
+     * Whether the input an optimistic read consumed may have changed under it: the reader mutated the window, or
+     * the memory manager rearranged the buffer, since the two values were read.
+     * @param mutex - The input mutex.
+     * @param epoch - Window epoch read before the input.
+     * @param layout - Buffer seqlock value read before the input.
+     */
+    protected _inputMovedSince (mutex: BiosignalMutex, epoch: number | null, layout: number | null) {
+        return mutex.windowEpochSync(IOMutex.MUTEX_SCOPE.INPUT) !== epoch
+               || mutex.seqlockValue(IOMutex.MUTEX_SCOPE.INPUT) !== layout
     }
 
     /**

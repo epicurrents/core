@@ -54,12 +54,14 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     static readonly DATA_UNIT_DURATION_LENGTH = 1
     static readonly DATA_UNIT_DURATION_NAME = 'data_unit_duration'
     static readonly DATA_UNIT_DURATION_POS = 3
-    /** 32-bit position of the buffer master lock. */
-    static readonly MASTER_LOCK_POS = 0
-    /** Timeot (in ms) for waiting the buffer master lock to be lifted. */
-    static readonly MASTER_LOCK_TIMEOUT = 5000
-    /** Buffer master lock value when the buffer is locked. */
-    static readonly MASTER_LOCK_VALUE = 1
+    /**
+     * 32-bit position of the seqlock in a buffer shared through the memory manager. The manager's worker holds
+     * the seqlock while it rearranges the buffer, and every mutex in the buffer waits it out before taking a lock of
+     * its own; see `setSeqlockPosition` of the base class.
+     */
+    static readonly SEQLOCK_POS = 0
+    /** Timeout (in ms) for waiting the buffer seqlock to be released. */
+    static readonly SEQLOCK_TIMEOUT = 5000
 
     // Mutex meta fields
     /** Length of the signal range allocation value. */
@@ -162,7 +164,7 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         return Math.ceil(dataLength/dataUnitDuration - 1e-6)*dataUnitDuration
     }
 
-    /** Master lock of the buffer holding this mutex. */
+    /** Seqlock cell of the buffer holding this mutex. */
     protected _bufferLock = null as Int32Array | null
 
     /**
@@ -550,36 +552,25 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     /////////////////////////////////////////////////////////////////////////
 
     /**
-     * Wait for the master data buffer to be unlocked.
+     * Wait for the buffer seqlock to be released.
      * @returns true once the buffer is available, false if timed out.
      */
     protected _awaitBufferLock () {
         if (!this._bufferLock) {
             return true
         }
-        const totalRetries = 5
-        let retriesLeft = totalRetries
-        while (retriesLeft) {
-            const lockState = Atomics.wait(
-                this._bufferLock,
-                BiosignalMutex.MASTER_LOCK_POS,
-                BiosignalMutex.MASTER_LOCK_VALUE,
-                BiosignalMutex.MASTER_LOCK_TIMEOUT
-            )
-            if (lockState === 'not-equal') {
-                return true
-            } else if (lockState === 'timed-out') {
-                Log.warn(`Master buffer lock timed out.`, SCOPE)
+        const deadline = Date.now() + BiosignalMutex.SEQLOCK_TIMEOUT
+        let value = Atomics.load(this._bufferLock, 0)
+        while (IOMutex.isSeqlockHeld(value)) {
+            const remaining = deadline - Date.now()
+            if (remaining <= 0) {
+                Log.warn(`Buffer seqlock timed out.`, SCOPE)
                 return false
-            } else {
-                Log.debug(
-                    `Waiting for master buffer lock to open, retry ${totalRetries - retriesLeft + 1}/${totalRetries}.`,
-                    SCOPE
-                )
             }
-            retriesLeft--
+            Atomics.wait(this._bufferLock, 0, value, remaining)
+            value = Atomics.load(this._bufferLock, 0)
         }
-        return false
+        return true
     }
 
     /**
@@ -885,9 +876,11 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
             Log.error(`Attempted to initialize signal buffers that had already been initialized!`, SCOPE)
             return false
         }
-        // Save master buffer lock position.
-        Log.debug(`Setting master buffer lock position for BiosignalMutex.`, SCOPE)
-        this._bufferLock = new Int32Array(buffer).subarray(BiosignalMutex.MASTER_LOCK_POS, 1)
+        // The memory manager keeps the buffer seqlock in the first element of its buffer and allocates from the second
+        // on. A mutex starting on the first element has its own lock there, in a buffer of its own.
+        const hasSeqlock = bufferStart > BiosignalMutex.SEQLOCK_POS
+        this.setSeqlockPosition(hasSeqlock ? BiosignalMutex.SEQLOCK_POS : null)
+        this._bufferLock = hasSeqlock ? new Int32Array(buffer, BiosignalMutex.SEQLOCK_POS*4, 1) : null
         if (!this._awaitBufferLock()) {
             Log.error(`Cannot initialize mutex buffers, master buffer did not become available.`, SCOPE)
             return false
@@ -1162,7 +1155,7 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
      */
     releaseSignalArrays () {
         this.releaseOutputBufferViews()
-        // _bufferLock is a private view into the master lock region of the old
+        // _bufferLock is a private view into the buffer seqlock region of the old
         // buffer; null it so the next `initSignalBuffers` re-derives it from the
         // newly bound buffer.
         this._bufferLock = null as unknown as Int32Array
