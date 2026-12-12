@@ -14,7 +14,6 @@ import {
     type MutexScope,
 } from 'asymmetric-io-mutex'
 import { concatTypedNumberArrays, floatsAreEqual } from '#util/signal'
-import { NUMERIC_ERROR_VALUE } from '#util/constants'
 import { Log } from 'scoped-event-log'
 
 const SCOPE = 'BiosignalMutex'
@@ -597,10 +596,11 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
      */
     protected async _getRangeAllocated (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT):
     Promise<MutexMetaField | null> {
-        const range = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
+        // The callback is synchronous: the lock is released when it returns, not when a promise it returned settles.
+        const range = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
             const range = this._getMetaFieldProperties(scope, BiosignalMutex.RANGE_ALLOCATED_NAME)
             if (range) {
-                range.data = await this._getMetaFieldValue(scope, BiosignalMutex.RANGE_ALLOCATED_NAME) || undefined
+                range.data = this._metaFieldData(scope, range)
             }
             return range
         })
@@ -613,10 +613,11 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
      */
     protected async _getRangeEnd (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT):
     Promise<MutexMetaField | null> {
-        const range = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
+        // The callback is synchronous: the lock is released when it returns, not when a promise it returned settles.
+        const range = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
             const range = this._getMetaFieldProperties(scope, BiosignalMutex.RANGE_END_NAME)
             if (range) {
-                range.data = await this._getMetaFieldValue(scope, BiosignalMutex.RANGE_END_NAME) || undefined
+                range.data = this._metaFieldData(scope, range)
             }
             return range
         })
@@ -629,10 +630,11 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
      */
     protected async _getRangeStart (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT):
     Promise<MutexMetaField | null> {
-        const range = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
+        // The callback is synchronous: the lock is released when it returns, not when a promise it returned settles.
+        const range = await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
             const range = this._getMetaFieldProperties(scope, BiosignalMutex.RANGE_START_NAME)
             if (range) {
-                range.data = await this._getMetaFieldValue(scope, BiosignalMutex.RANGE_START_NAME) || undefined
+                range.data = this._metaFieldData(scope, range)
             }
             return range
         })
@@ -660,19 +662,16 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
      */
     protected async _getSignals (scope: MutexScope = IOMutex.MUTEX_SCOPE.OUTPUT) {
         const sigs = [] as Float32Array[]
-        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, async () => {
+        // Every channel is read inside one synchronous callback, so the channels are those of a single state of the
+        // window. The lock is released when the callback returns, and an await in it would leave the rest of the
+        // channels to be read after that.
+        await this.executeWithLock(scope, IOMutex.OPERATION_MODE.READ, () => {
             const dataViews = scope === IOMutex.MUTEX_SCOPE.INPUT
                               ? this._inputDataViews
                               : (this._outputData?.arrays || []).map(a => a.view)
-            for (let i=0; i<dataViews.length; i++) {
-                // Get the updated signal data end
-                const updatedEndPos = (await this._getDataFieldValue(
-                                          scope, i, BiosignalMutex.SIGNAL_UPDATED_END_NAME
-                                      ) || [NUMERIC_ERROR_VALUE])[0]
-                if (updatedEndPos === NUMERIC_ERROR_VALUE) {
-                    Log.warn(`Could not verify input signals; updated range end was not found.`, SCOPE)
-                }
-                sigs.push(this._windowAnchoredSamples(dataViews[i] as Float32Array, updatedEndPos))
+            for (const dataView of dataViews) {
+                const view = dataView as Float32Array
+                sigs.push(this._windowAnchoredSamples(view, view[BiosignalMutex.SIGNAL_UPDATED_END_POS]))
             }
         })
         return sigs
@@ -690,6 +689,25 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
                                   : (this._outputData?.arrays || []).map(a => a.view as Float32Array)
         })
         return dataViews
+    }
+
+    /**
+     * Read the value of a meta `field` from the views as they are, without taking a lock. For use inside a callback
+     * given to `executeWithLock`, which must not await.
+     * @param scope - Scope the field belongs to.
+     * @param field - Properties of the field, as `_getMetaFieldProperties` returns them.
+     * @returns View into the field's values, or undefined if the meta buffer of the scope is not bound.
+     */
+    protected _metaFieldData (scope: MutexScope, field: MutexMetaField) {
+        const metaView = scope === IOMutex.MUTEX_SCOPE.INPUT ? this._inputMetaView : this._outputMeta.view
+        if (!metaView) {
+            return undefined
+        }
+        const value = metaView.subarray(field.position, field.position + field.length)
+        if (field.constructor.name === 'Int32Array') {
+            return value
+        }
+        return new field.constructor(value.buffer, value.byteOffset, value.byteLength/4)
     }
 
     /**
