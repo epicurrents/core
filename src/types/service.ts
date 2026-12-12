@@ -420,6 +420,10 @@ export interface SignalCacheMutex extends AsymmetricMutex {
      *          - end is the buffer range end (in seconds)
      *          - signals[i].start is the updated signal data start index
      *          - signals[i].end is the updated signal data end index
+     * @remarks
+     * The signals are live views into the shared buffer and the lock is released before the part is returned, so a
+     * rearrangement of the buffer or a write to the cache can change what they show. Use `withCachePart` to read
+     * samples from them.
      */
     asCachePart(): Promise<SignalCachePart>
     /**
@@ -474,6 +478,14 @@ export interface SignalCacheMutex extends AsymmetricMutex {
      * @param rangeEnd - End of the buffered singal range (in seconds).
      */
     setSignalRange(rangeStart: number, rangeEnd: number): void
+    /**
+     * Run `reader` with the output signals as a cache part while the read lock of the cache is held, so the part is
+     * one consistent snapshot and neither a write to the cache nor a rearrangement of the shared buffer can take place
+     * before `reader` returns.
+     * @param reader - Synchronous function given the part; the lock is released when it returns, not when a promise it returned settles. The signals of the part are live views into the buffer, and must be copied to outlive the call.
+     * @returns Promise that resolves with what `reader` returned, or null if the lock could not be taken.
+     */
+    withCachePart<T>(reader: (part: SignalCachePart) => T): Promise<T | null>
     /**
      * Replace the buffered signals with new signal arrays. Both the number of signals and
      * the length of individual signal arrays must match those of the existing signals.

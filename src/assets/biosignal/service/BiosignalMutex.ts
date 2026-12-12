@@ -711,6 +711,37 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     }
 
     /**
+     * Build the cache part of the output signals from the views as they are, without taking a lock. For use inside a
+     * callback given to `executeWithLock`, which must not await.
+     * @returns The part, its signals as live views into the buffer.
+     */
+    protected _outputCachePart () {
+        const cachePart = {
+            start: 0,
+            end: 0,
+            signals: [],
+        } as SignalCachePart
+        const rangeValue = (name: string) => {
+            const field = this._getMetaFieldProperties(IOMutex.MUTEX_SCOPE.OUTPUT, name)
+            const data = field ? this._metaFieldData(IOMutex.MUTEX_SCOPE.OUTPUT, field) : undefined
+            return data?.[0] || 0
+        }
+        cachePart.start = rangeValue(BiosignalMutex.RANGE_START_NAME)
+        cachePart.end = rangeValue(BiosignalMutex.RANGE_END_NAME)
+        for (const array of this._outputData?.arrays || []) {
+            const view = array.view as Float32Array
+            const updatedEnd = view[BiosignalMutex.SIGNAL_UPDATED_END_POS]
+            cachePart.signals.push({
+                data: this._windowAnchoredSamples(view, updatedEnd),
+                samplingRate: view[BiosignalMutex.SIGNAL_SAMPLING_RATE_POS],
+                start: view[BiosignalMutex.SIGNAL_UPDATED_START_POS],
+                end: updatedEnd,
+            })
+        }
+        return cachePart
+    }
+
+    /**
      * Record the run of samples a channel keeps after its window moved, as `[start, end)` sample positions from the
      * new window start. A run left with no samples is recorded empty and the whole buffer is zeroed; otherwise the
      * buffer before the kept run is zeroed, so neither the fields nor the buffer present samples of the previous window
@@ -843,24 +874,8 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
     /////////////////////////////////////////////////////////////////////////
 
     async asCachePart () {
-        const cachePart = {
-            start: 0,
-            end: 0,
-            signals: []
-        } as SignalCachePart
-        const signalData = await this._getSignals(IOMutex.MUTEX_SCOPE.OUTPUT)
-        cachePart.start = (await this.outputRangeStart as number) || 0
-        cachePart.end = (await this.outputRangeEnd as number) || 0
-        for (let i=0; i<signalData.length; i++) {
-            const updRange = await this._signalUpdatedRange(i, IOMutex.MUTEX_SCOPE.OUTPUT)
-            cachePart.signals[i] = {
-                data: signalData[i],
-                samplingRate: await this._signalSamplingRate(i, IOMutex.MUTEX_SCOPE.OUTPUT),
-                start: updRange[0][0],
-                end: updRange[1][0],
-            }
-        }
-        return cachePart
+        const cachePart = await this.withCachePart(part => part)
+        return cachePart || { start: 0, end: 0, signals: [] } as SignalCachePart
     }
 
     async clearSignals () {
@@ -1307,6 +1322,14 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
             return null
         }
         return Atomics.load(view, BiosignalMutex.WINDOW_EPOCH_POS)
+    }
+
+    async withCachePart<T> (reader: (part: SignalCachePart) => T): Promise<T | null> {
+        let result = null as T | null
+        await this.executeWithLock(IOMutex.MUTEX_SCOPE.OUTPUT, IOMutex.OPERATION_MODE.READ, () => {
+            result = reader(this._outputCachePart())
+        })
+        return result
     }
 
     /**

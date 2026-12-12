@@ -20,7 +20,6 @@ import { CommonBiosignalSettings, type ConfigChannelLayout, type TrendEpochScali
 import { type SignalCachePart } from '#types/service'
 import { type TypedNumberArray, type TypedNumberArrayConstructor } from '#types/util'
 import { Log } from 'scoped-event-log'
-//import { BiosignalMutex } from '#assets/biosignal'
 import { LTTB } from 'downsample'
 import { FLOAT16_EPS, FLOAT32_EPS, FLOAT64_EPS, NUMERIC_ERROR_VALUE } from './constants'
 import { deepClone } from './general'
@@ -52,111 +51,6 @@ function _cachedFilter (key: string, build: () => SOSFilter): SOSFilter {
     }
     return f
 }
-
-/**
- * Get the list of active channels from raw source channels.
- * @param source - Source mutex.
- * @param sourceChannels - Raw source recording channels.
- * @param start - Range start in seconds.
- * @param end - Range end in seconds.
- * @param config - Possible configuration.
- * @remarks
- * This used to be a helper method in a removed feature. It is kept here in case the feature
- * in question or a similar feature is added.
-
-const calculateReferencedSignals = async (
-    source: BiosignalMutex,
-    sourceChannels: BiosignalChannel[],
-    start: number,
-    end: number,
-    config: {
-        filterPaddingSeconds: number
-        exclude?: number[]
-        include?: number[]
-    }
-) => {
-    // Check that cache has the part that we need
-    const inputRangeStart = await source.inputRangeStart
-    const inputRangeEnd = await source.inputRangeEnd
-    if (
-        inputRangeStart === null || start < inputRangeStart ||
-        inputRangeEnd === null || end > inputRangeEnd
-    ) {
-        // TODO: Signal that the required part must be loaded by the file loader first
-        Log.error("Cannot return signal part, requested raw signals have not been loaded yet.", SCOPE)
-        return
-    }
-    const relStart = start - inputRangeStart
-    const relEnd = end - inputRangeStart
-    // Only calculate avera once
-    const avgMap = null as null | Float32Array
-    // Filter channels, if needed
-    const channels = (config?.include?.length || config?.exclude?.length)
-                     ? [] as MontageChannel[] : sourceChannels
-    // Prioritize include -> only process those channels
-    if (config?.include?.length) {
-        for (const c of config.include) {
-            if (sourceChannels[c].active !== NUMERIC_ERROR_VALUE) {
-                channels.push(sourceChannels[c])
-            }
-        }
-    } else if (config?.exclude?.length) {
-        for (let i=0; i<sourceChannels.length; i++) {
-            if (config.exclude.indexOf(i) === -1 && sourceChannels[i].active !== NUMERIC_ERROR_VALUE) {
-                channels.push(sourceChannels[i])
-            }
-        }
-    }
-    for (const chan of channels) {
-        const activeSig = (await source.inputSignals)[chan.active]
-        const {
-            filterLen, filterStart, filterEnd,
-            paddingStart, paddingEnd,
-            rangeStart, rangeEnd,
-            signalStart, signalEnd,
-        } = getFilterPadding([relStart, relEnd] || [], activeSig.length, chan, config)
-        const activeRange = activeSig.subarray(signalStart, signalEnd)
-        // Need to calculate signal relative to reference(s), one datapoint at a time.
-        // Check that active signal and all reference signals have the same length.
-        const refSignals = [] as Float32Array[]
-        for (const ref of chan.reference) {
-            const refSig = (await source.inputSignals)[chan.active]
-            if (activeSig.length === refSig.length) {
-                refSignals.push(refSig.subarray(signalStart, signalEnd))
-            }
-        }
-        // We must preserve space for padding on both ends of the signal array.
-        const derivSig = new Float32Array(filterEnd - filterStart)
-        let j = 0
-        for (let n=filterStart; n<filterEnd; n++) {
-            // Just add zero if we are outside tha actual signal range
-            if (n < 0 || n >= activeRange.length) {
-                derivSig.set([0], j)
-                j++
-                continue
-            }
-            // Check if the average for this particular datapoint has already been calculated
-            if (!avgMap) {
-                const avgMap = new Float32Array(derivSig.length).fill(0.0)
-                for (const ref of refSignals) {
-                    if (refSignals.length > 1) {
-                        // Calculate average reference and cache it
-                        for (let i=0; i<ref.length; i++) {
-                            avgMap[i] += ref[i]/refSignals.length
-                        }
-                    } else if (refSignals.length === 1) {
-                        avgMap.set(ref)
-                    }
-                }
-            }
-            j++
-        }
-        chan.signal = new Float32Array(activeRange.map((val: number, idx: number) => {
-            return val - (avgMap ? avgMap[idx] : 0)
-        }))
-    }
-}
-*/
 
 /**
  * Compute one amplitude-integrated trend epoch from a derived bipolar signal.

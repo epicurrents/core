@@ -534,6 +534,29 @@ describe('GenericSignalReader', () => {
             return reader
         }
 
+        it('copies the samples inside the locked read of a cache that offers one', async () => {
+            const source = ramp(100)
+            const cache = {
+                ...makeCache([{ data: source, samplingRate: 1 }]),
+                withCachePart: vi.fn(async (read: (part: unknown) => unknown) => {
+                    const part = { start: 0, end: RECORDING_LENGTH, signals: [{ data: source, samplingRate: 1 }] }
+                    const result = read(part)
+                    // What the cache holds changes once the lock is released.
+                    source.fill(0)
+                    return result
+                }),
+            }
+            const reader = new CacheInjectReader()
+            reader.testFileTypeHeader = { version: '1.0' }
+            reader.testTotalRecordingLength = RECORDING_LENGTH
+            reader.testTotalDataLength = RECORDING_LENGTH
+            reader.testCache = cache
+            const result = await reader.getSignals([0, 3])
+            expect(cache.withCachePart).toHaveBeenCalledTimes(1)
+            expect(cache.asCachePart).not.toHaveBeenCalled()
+            expect(Array.from(result!.signals[0].data)).toEqual([1, 2, 3])
+        })
+
         it('returns every datapoint of a range that does not end on a sample boundary', async () => {
             const reader = makeReader([{ data: ramp(100), samplingRate: 1 }])
             // [0, 10.3) at 1 Hz holds the datapoints at t = 0…10.

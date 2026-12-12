@@ -2130,6 +2130,11 @@ export default abstract class GenericSignalReader extends GenericSignalProcessor
                 this._awaitData.splice(waiterIdx, 1)
             }
         }
+        if ('withCachePart' in this._cache) {
+            // The samples are copied out of the shared buffer while the read lock is held, which keeps a rearrangement
+            // of the buffer from moving the cache until the copy is complete.
+            return this._cache.withCachePart(part => this._viewAnchoredPart(part, range, config))
+        }
         return this._viewAnchoredPart(await this._cache.asCachePart(), range, config)
     }
 
