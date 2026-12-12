@@ -170,6 +170,40 @@ describe('SignalReaderOpQueue', () => {
         expect(queue.pending).toBe(0)
     })
 
+    test.each([0, 1, 2, 3, 4, 5, 6, 7, 8])(
+        'an op enqueued %i microtasks after the last one finished is run',
+        async (steps) => {
+            // The pump has found the queue empty but has not settled yet when a caller woken by its last op
+            // enqueues the next one.
+            const queue = new SignalReaderOpQueue()
+            const log: string[] = []
+            let finish!: () => void
+            const finished = new Promise<void>(resolve => { finish = resolve })
+            queue.enqueue({
+                kind: 'load',
+                stream: 'view',
+                run: async () => {
+                    finish()
+                },
+                settleSuperseded: () => undefined,
+            })
+            await finished
+            for (let i = 0; i < steps; i++) {
+                await null
+            }
+            queue.enqueue({
+                kind: 'load',
+                stream: 'view',
+                run: async () => {
+                    log.push('ran')
+                },
+                settleSuperseded: () => undefined,
+            })
+            await until(() => log.length > 0)
+            await queue.whenIdle()
+            expect(queue.pending).toBe(0)
+        }
+    )
     test('a throwing op does not stop the pump', async () => {
         const queue = new SignalReaderOpQueue()
         const log: string[] = []

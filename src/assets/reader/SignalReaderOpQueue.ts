@@ -81,15 +81,24 @@ export default class SignalReaderOpQueue {
         this._running = false
     }
 
-    /** Append an operation and start the pump if it is idle. */
+    /**
+     * Append an operation and start the pump if it is idle.
+     *
+     * Whether a pump is draining is read from `_running`, which the pump clears in the same step it finds the queue
+     * empty. `_pumpPromise` settles some microtasks later, and an op enqueued in between, by a caller woken by the
+     * last op, would otherwise be left in the queue with no pump to run it.
+     */
     enqueue (op: ReaderOp): void {
         this._queue.push(op)
-        if (this._pumpPromise) {
+        if (this._running) {
             return
         }
-        this._pumpPromise = this._pump().finally(() => {
-            this._pumpPromise = null
+        const pump = this._pump().finally(() => {
+            if (this._pumpPromise === pump) {
+                this._pumpPromise = null
+            }
         })
+        this._pumpPromise = pump
     }
 
     /**
