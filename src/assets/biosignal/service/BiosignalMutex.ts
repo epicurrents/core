@@ -1041,6 +1041,18 @@ export default class BiosignalMutex extends IOMutex implements SignalCacheMutex 
         })
     }
 
+    /**
+     * Lock-free synchronous version of the `inputSignalViews` getter: each input channel's whole array, metadata
+     * header included, as a live view into the shared buffer. The views are those of the buffer's current layout, so
+     * they can be read while the buffer seqlock is held, which is when no lock can be taken.
+     */
+    inputSignalViewsSync (): Float32Array[] | null {
+        if (!this._inputDataViews.length) {
+            return null
+        }
+        return this._inputDataViews.map(view => view as unknown as Float32Array)
+    }
+
     async insertSignals (signalPart: SignalCachePart) {
         if (!this._outputData) {
             return

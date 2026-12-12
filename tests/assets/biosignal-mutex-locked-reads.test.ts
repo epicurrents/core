@@ -110,6 +110,18 @@ describe('BiosignalMutex locked reads', () => {
         expect(await writer.withCachePart(reader)).toBeNull()
         expect(reader).not.toHaveBeenCalled()
     })
+    test('The input views are given without a lock, header included', async () => {
+        const { consumer } = await buildPair()
+        const lock = vi.spyOn(consumer, 'lock')
+        const views = consumer.inputSignalViewsSync()
+        expect(lock).not.toHaveBeenCalled()
+        expect(views).toHaveLength(3)
+        // Three header elements, then the samples.
+        expect(Array.from(views![1].subarray(3, 6))).toEqual([101, 102, 103])
+    })
+    test('There are no input views to give before an input has been coupled', () => {
+        expect(new BiosignalMutex().inputSignalViewsSync()).toBeNull()
+    })
     test('The lock is free once the signals have been returned', async () => {
         const { consumer, writer } = await buildPair()
         await consumer.inputSignals
