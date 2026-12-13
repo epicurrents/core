@@ -12,7 +12,9 @@ import {
     BiosignalChannelDerivationTemplate,
     BiosignalChannelTemplate,
     BiosignalFilterType,
+    BiosignalMontageGroupedTemplate,
     BiosignalMontageSideOrder,
+    BiosignalMontageTemplate,
     SetupChannel,
 } from './biosignal'
 import { MediaDataset } from './dataset'
@@ -307,8 +309,19 @@ export type CommonBiosignalSettings = {
     /////////////////////////
     // Setups and montages //
     /////////////////////////
-    /** Default montages for different setups. */
-    defaultMontages?: { [setup: string]: [string, string][] }
+    /**
+     * Default montages for different setups, as `[name, label]` in the order a recording lists them. An entry may
+     * give a template of its own as a third item, used in place of the module's template of that name; the montage
+     * keeps the entry's place in the list either way. The template goes by the entry's name, whatever its own, so it
+     * is also the base a template naming that montage is resolved against.
+     */
+    defaultMontages?: {
+        [setup: string]: [
+            name: string,
+            label: string,
+            template?: BiosignalMontageTemplate | BiosignalMontageGroupedTemplate,
+        ][]
+    }
     /** Which setups to load from the available defaults. */
     defaultSetups?: string[]
     /** Label settings; if not defined, labels are disabled. */
