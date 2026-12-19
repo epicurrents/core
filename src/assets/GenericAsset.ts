@@ -256,7 +256,8 @@ export default abstract class GenericAsset implements BaseAsset {
         }
         const protectedKey = `_${property}` as keyof this
         const value = newValue as this[keyof this]
-        if (property.startsWith('_') || this[protectedKey] === undefined) {
+        // A backing field declared without a value is an own property holding `undefined`, and stays settable.
+        if (property.startsWith('_') || (this[protectedKey] === undefined && !Object.hasOwn(this, protectedKey))) {
             // Only allow setting public property values not starting with an underscore to prevent meddling with
             // properties from the prototype or infinite call stacks when trying to use an explicit setter.
             Log.error(

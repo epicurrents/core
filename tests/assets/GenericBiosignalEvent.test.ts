@@ -121,6 +121,24 @@ describe('GenericBiosignalEvent', () => {
             expect(event.color).toEqual([255, 0, 0, 1])
             expect(event.opacity).toBe(0.5)
         })
+
+        it('should not share a channels array with the options or another event', () => {
+            const shared = [] as (number | string)[]
+            const first = new TestBiosignalEvent('A', 1, 0, 'a', { channels: shared })
+            const second = new TestBiosignalEvent('B', 2, 0, 'b', { channels: shared })
+            first.channels = ['Fp1']
+            expect(first.channels).toEqual(['Fp1'])
+            expect(second.channels).toEqual([])
+            expect(shared).toEqual([])
+        })
+
+        it('should set a colour and an opacity on an event created without them', () => {
+            const event = new TestBiosignalEvent('A', 1, 0, 'a')
+            event.color = [255, 0, 0, 1]
+            event.opacity = 0.5
+            expect(event.color).toEqual([255, 0, 0, 1])
+            expect(event.opacity).toBe(0.5)
+        })
     })
 
     describe('labelFromTemplate', () => {
@@ -208,13 +226,6 @@ describe('GenericBiosignalEvent', () => {
             event.opacity = 0.8
             expect(event.opacity).toBe(0.8)
             expect(mockEventBus.dispatchScopedEvent).toHaveBeenCalled()
-        })
-
-        it('should not set color when initially undefined', () => {
-            const event = new TestBiosignalEvent('Test', 0, 1, 'test')
-            event.color = [0, 255, 0, 1]
-            // _setPropertyValue rejects setting undefined properties
-            expect(event.color).toBeUndefined()
         })
     })
 

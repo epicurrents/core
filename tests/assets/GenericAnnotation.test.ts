@@ -216,6 +216,12 @@ describe('GenericAnnotation', () => {
             expect(blank.label).toBe('')
             expect(absent.label).toBe('value')
         })
+
+        it('should set a label on an annotation given none', () => {
+            const annotation = new TestAnnotation('test', 'value', 'type')
+            annotation.label = 'Named'
+            expect(annotation.label).toBe('Named')
+        })
     })
 
     describe('serialize', () => {

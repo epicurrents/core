@@ -147,7 +147,8 @@ export default abstract class GenericBiosignalEvent extends GenericAnnotation im
         this._start = start
         // Optional properties.
         this._background = options.background ?? false
-        this._channels = options.channels ?? []
+        // A copy, since the channels setter writes the array in place and a caller's array may be shared.
+        this._channels = [...(options.channels ?? [])]
         this._class = options.class ?? 'event'
         this._color = options.color
         this._opacity = options.opacity

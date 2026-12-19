@@ -279,6 +279,8 @@ Every setter on `GenericBiosignalResource` (and all assets) calls `_setPropertyV
 
 The inverse is the trap: **an assignment to the backing field sets the value and announces nothing.** A consumer that registered its listeners on mount and otherwise does not poll — which is every one of them — never learns of the change, so the asset holds the right value while the interface shows the state it had when it mounted. Anything a subclass sets after construction, and in particular anything set from a promise the constructor started, goes through the public setter or `_setPropertyValue`. Writing `this._state` where `this.state` was meant is the shape this takes, and it fails silently in the one direction nothing tests: later than the interface.
 
+A property is settable when its backing field `_<name>` holds a value or is an own field of the asset, which a field declared without a value is; `_setPropertyValue` refuses any other name, so a setter whose backing field is never declared does nothing. An array value is written into the existing backing array in place, so an asset owns the arrays it holds: a constructor copies an array it is handed, or setting the property on one asset changes every asset that shares the array.
+
 ---
 
 ## Other public subsystems
