@@ -77,6 +77,8 @@ import type {
     AmplitudeEnvelopeElement,
     AnnotationEventTemplate,
     AnnotationLabelTemplate,
+    AnnotationSet,
+    AnnotationSetTemplate,
     BiosignalAnnotationEvent,
     BiosignalAnnotationEventOptions,
     BiosignalCacheDerivationSlot,
@@ -155,6 +157,7 @@ import type {
     SignalPolarity,
     SignalRange,
     SourceChannel,
+    StoredAnnotationSet,
     VideoAttachment,
     WorkerMontage,
 } from './biosignal'
@@ -162,6 +165,8 @@ export {
     AmplitudeEnvelopeElement,
     AnnotationEventTemplate,
     AnnotationLabelTemplate,
+    AnnotationSet,
+    AnnotationSetTemplate,
     BiosignalAnnotationEvent,
     BiosignalAnnotationEventOptions,
     BiosignalCacheDerivationSlot,
@@ -240,6 +245,7 @@ export {
     SignalPolarity,
     SignalRange,
     SourceChannel,
+    StoredAnnotationSet,
     VideoAttachment,
     WorkerMontage,
 }

@@ -130,6 +130,44 @@ export type AnnotationLabelTemplate = AnnotationTemplate & {
     priority: number
 }
 /**
+ * One reading of a recording, shown, hidden and edited as a unit. Every resource has a default set, which holds the
+ * annotations of its file and those added to them; an application adds a set for each other annotator.
+ */
+export type AnnotationSet = {
+    /** The events of the set. */
+    events: readonly BiosignalAnnotationEvent[]
+    /** Identifier of the set, unique on its resource; `'default'` for the default set. */
+    id: string
+    /**
+     * Name to show for the set, and the `annotator` of each of its annotations. Empty for the default set, whose
+     * annotations keep their own.
+     */
+    label: string
+    /** The labels of the set. */
+    labels: readonly AnnotationLabel[]
+    /** Is the set locked against modification. */
+    locked: boolean
+    /** Is the set visible. */
+    visible: boolean
+}
+/**
+ * Object template to use when adding an annotation set.
+ */
+export type AnnotationSetTemplate = {
+    /** The events of the set; empty for an annotator who marked nothing. */
+    events: AnnotationEventTemplate[]
+    /** Identifier of the set. A set already on the resource under it is replaced. */
+    id: string
+    /** Name to show for the set. */
+    label: string
+    /** The labels of the set. */
+    labels?: AnnotationLabelTemplate[]
+    /** Is the set locked against modification (default true). */
+    locked?: boolean
+    /** Is the set visible; defaults to the visibility of the set it replaces, or to true. */
+    visible?: boolean
+}
+/**
  * Annotation for a single moment or period of time in a biosignal resource.
  */
 export interface BiosignalAnnotationEvent extends Annotation {
@@ -1490,6 +1528,8 @@ export type BiosignalReferenceChannelTemplate = {
  * BiosignalResource is a collection of uniform or polygraphic biosignals.
  */
 export interface BiosignalResource extends DataResource {
+    /** Id of the active annotation set; see {@link setActiveAnnotationSet}. */
+    readonly activeAnnotationSet: string
     /** Currently active montage. */
     activeMontage: BiosignalMontage | null
     /** List of channels as recorded. */
@@ -1506,14 +1546,26 @@ export interface BiosignalResource extends DataResource {
     /** Duration of the actual signal data in seconds, without gaps. */
     dataDuration: number
     /**
+     * Annotation sets of this resource: the default set, then the others in the order they were added. Adding,
+     * removing, locking, showing, hiding or activating a set announces a change of this property. An edit of the active
+     * set announces one of `events` or `labels` instead.
+     */
+    readonly annotationSets: readonly AnnotationSet[]
+    /**
      * Why annotations are held against adding and removing, or null while they are not. Unlike {@link lockAnnotations}
      * a hold can be released, by setting it back to null, and it locks no existing annotation: an application holds a
      * resource while nothing added to it would be kept, and announces the reason when it refuses an addition.
      */
     annotationsHold: string | null
-    /** Are annotations locked against modification (adding, removing, or editing), for good or by a hold. */
+    /**
+     * Are annotations locked against modification (adding, removing, or editing): for good, by a hold, or because the
+     * active annotation set is locked.
+     */
     annotationsLocked: boolean
-    /** List of events. */
+    /**
+     * The events of the active annotation set, which are the ones being edited, saved and exported. The events to
+     * draw or list are {@link visibleEvents}.
+     */
     events: BiosignalAnnotationEvent[]
     /**
      * Interruptions in source signal data as an array of
@@ -1580,6 +1632,15 @@ export interface BiosignalResource extends DataResource {
     /** This resource's currently visible channels (primarily montage channels if a montage is active). */
     visibleChannels: (MontageChannel | SourceChannel)[]
     /**
+     * The events of every visible annotation set, in ascending order of start time. Changes are announced as changes
+     * of `annotationSets` and `events`.
+     */
+    readonly visibleEvents: readonly BiosignalAnnotationEvent[]
+    /**
+     * The labels of every visible annotation set. Changes are announced as changes of `annotationSets` and `labels`.
+     */
+    readonly visibleLabels: readonly AnnotationLabel[]
+    /**
      * Register a cascade montage on this recording — N vertically stacked rows of one source
      * channel, each row a different `pageLength`-second slice. Constructs the modality-appropriate
      * cascade class via the `_constructCascadeMontage` hook (modality subclasses override the
@@ -1604,6 +1665,14 @@ export interface BiosignalResource extends DataResource {
         rowCount: number,
         pageLength: number,
     ): Promise<BiosignalMontage | null>
+    /**
+     * Add annotation sets to this resource. A set replaces the one with the same id in its place, and the active set
+     * stays the active one. The events and labels are created with the label of their set as the annotator. A lock or
+     * a hold on the annotations does not refuse a set, since adding one is no edit of theirs.
+     * @param templates - Templates of the sets to add.
+     * @returns False, with nothing added, if the resource cannot create the annotations from templates.
+     */
+    addAnnotationSets (...templates: AnnotationSetTemplate[]): boolean
     /**
      * Add the given `cursors` to this resource.
      * @param cursors - Cursors to add.
@@ -1660,6 +1729,19 @@ export interface BiosignalResource extends DataResource {
      * @param templates - Templates to use for the labels.
      */
     addLabelsFromTemplates (context: PropertyChangeContext | null, ...templates: AnnotationLabelTemplate[]): void
+    /**
+     * Can the user edit or remove `annotation`: it is an unlocked event or label of the active annotation set. A
+     * lock or hold on adding annotations is told by {@link annotationsLocked}.
+     * @param annotation - The event or label.
+     */
+    isAnnotationEditable (annotation: { id: string, locked: boolean }): boolean
+    /**
+     * Lock an annotation set, and each of its events and labels, against modification. This operation is irreversible;
+     * a set that is to be edited again is added again.
+     * @param id - Identifier of the set.
+     * @returns False if the resource has no such set.
+     */
+    lockAnnotationSet (id: string): boolean
     /**
      * Lock all annotations on this resource against modification.
      * Sets `annotationsLocked` to true and marks every existing event and label as `locked`.
@@ -1800,6 +1882,13 @@ export interface BiosignalResource extends DataResource {
      */
     releaseBuffers (): Promise<void>
     /**
+     * Remove an annotation set with its events and labels; the default set becomes the active one if the set was. The
+     * default set cannot be removed.
+     * @param id - Identifier of the set.
+     * @returns False if the resource has no such set, or it is the default one.
+     */
+    removeAnnotationSet (id: string): boolean
+    /**
      * Remove the given `events` from this recording, returning them as an array.
      *
      * Two calling conventions are accepted (see `addEvents` for details).
@@ -1822,6 +1911,21 @@ export interface BiosignalResource extends DataResource {
      * @returns Promise that resolves as true if the montage was removed, false if the recording has no such montage.
      */
     removeMontage (name: string): Promise<boolean>
+    /**
+     * Show or hide an annotation set. The active set stays the active one while it is hidden, and is shown again when
+     * something is added to it.
+     * @param id - Identifier of the set.
+     * @param visible - Should the set be visible.
+     * @returns False if the resource has no such set.
+     */
+    setAnnotationSetVisible (id: string, visible: boolean): boolean
+    /**
+     * Make an annotation set the active one, showing it if it was hidden: `events` and `labels` become its events and
+     * labels, and it is what adding and removing them changes.
+     * @param id - Identifier of the set.
+     * @returns False if the resource has no such set.
+     */
+    setActiveAnnotationSet (id: string): boolean
     /**
      * Set the given montage as active.
      * @param montage - Montage index or name.
@@ -2635,6 +2739,8 @@ export interface SourceChannel extends BiosignalChannel, BaseAsset {
     /** Index of this channel. */
     index: number
 }
+/** An {@link AnnotationSet} as a resource keeps it, its arrays open to change. */
+export type StoredAnnotationSet = AnnotationSet & { events: BiosignalAnnotationEvent[], labels: AnnotationLabel[] }
 /**
  * Video attachment synchronized to biosignal data.
  */

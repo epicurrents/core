@@ -27,7 +27,7 @@ import type {
     WorkerResponse,
 } from '#types/service'
 import type { StudyContext } from '#types/study'
-import { INDEX_NOT_ASSIGNED } from '#util/constants'
+import { DEFAULT_KEY, INDEX_NOT_ASSIGNED } from '#util/constants'
 import { ConfigChannelFilter, UrlAccessOptions } from '#types/config'
 import GenericService from '#assets/service/GenericService'
 import SignalReadQueue from './SignalReadQueue'
@@ -216,7 +216,10 @@ export default abstract class GenericBiosignalService extends GenericService imp
             }
             const events = data.events as AnnotationEventTemplate[] | undefined
             if (events?.length) {
-                this._recording.addEventsFromTemplates({ source: 'system' }, ...events)
+                // The file's own, whichever annotation set is being edited while the signal is still read.
+                this._recording.addEventsFromTemplates(
+                    { annotationSet: DEFAULT_KEY, source: 'system' }, ...events
+                )
             }
             if (typeof data.exploredEnd === 'number') {
                 this._recording.exploredEnd = data.exploredEnd

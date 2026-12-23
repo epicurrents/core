@@ -4,6 +4,7 @@
  */
 
 import {
+    DEFAULT_KEY,
     GB_BYTES,
     GIGA,
     INDEX_NOT_ASSIGNED,
@@ -90,6 +91,7 @@ import {
     type RelayLogMessage,
 } from './worker'
 export {
+    DEFAULT_KEY,
     GB_BYTES,
     GIGA,
     INDEX_NOT_ASSIGNED,

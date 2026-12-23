@@ -15,7 +15,7 @@ import {
 import { nullPromise } from '#util/general'
 import { shiftMutexProperties } from '#util/worker'
 import GenericResource from '#assets/GenericResource'
-import { INDEX_NOT_ASSIGNED } from '#util/constants'
+import { DEFAULT_KEY, INDEX_NOT_ASSIGNED } from '#util/constants'
 import type {
     AnnotationLabel,
     PropertyChangeContext,
@@ -23,6 +23,8 @@ import type {
 import type {
     AnnotationLabelTemplate,
     AnnotationEventTemplate,
+    AnnotationSet,
+    AnnotationSetTemplate,
     BiosignalCacheDerivationSlot,
     BiosignalFilters,
     BiosignalAnnotationEvent,
@@ -40,6 +42,7 @@ import type {
     SignalInterruptionMap,
     SignalPart,
     SourceChannel,
+    StoredAnnotationSet,
     VideoAttachment,
 } from '#types/biosignal'
 import type {
@@ -106,6 +109,11 @@ const CONFIG_SCHEMA = {
 
 const SCOPE = 'GenericBiosignalResource'
 
+/** The set every resource starts with: empty, visible and open to edits. */
+function _defaultAnnotationSet (): StoredAnnotationSet {
+    return { events: [], id: DEFAULT_KEY, label: '', labels: [], locked: false, visible: true }
+}
+
 /**
  * Do two events carry the same codes: the same standards, each with the same value. An event made from a class
  * template may carry its codes as an empty array, which reads as no codes.
@@ -140,7 +148,14 @@ function _isPropertyChangeContext (value: unknown): value is PropertyChangeConte
 
 export default abstract class GenericBiosignalResource extends GenericResource implements BiosignalResource {
     // Protected properties.
+    /** Id of the annotation set whose events and labels are in `_events` and `_labels`. */
+    protected _activeAnnotationSet = DEFAULT_KEY
     protected _activeMontage: BiosignalMontage | null = null
+    /**
+     * Every annotation set, the default one first. What this holds of the active set's events and labels is out of
+     * date once they are edited, so sets are read through the `annotationSets` getter, which fills them in.
+     */
+    protected _annotationSets: StoredAnnotationSet[] = [_defaultAnnotationSet()]
     protected _annotationsHold: string | null = null
     protected _annotationsLocked: boolean = false
     protected _cacheProps: SignalDataCache | null = null
@@ -233,8 +248,16 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         }, this.id)
     }
 
+    get activeAnnotationSet () {
+        return this._activeAnnotationSet
+    }
+
     get activeMontage () {
         return this._activeMontage
+    }
+
+    get annotationSets (): readonly AnnotationSet[] {
+        return this._currentAnnotationSets()
     }
 
     get annotationsHold () {
@@ -251,6 +274,7 @@ export default abstract class GenericBiosignalResource extends GenericResource i
 
     get annotationsLocked () {
         return this._annotationsLocked || this._annotationsHold !== null
+            || this._annotationSets.some(set => set.id === this._activeAnnotationSet && set.locked)
     }
     set annotationsLocked (value: boolean) {
         if (this._annotationsLocked) {
@@ -567,9 +591,30 @@ export default abstract class GenericBiosignalResource extends GenericResource i
                : this._channels.filter(c => shouldDisplayChannel(c, true))
     }
 
+    get visibleEvents (): readonly BiosignalAnnotationEvent[] {
+        const visible = this._currentAnnotationSets().filter(set => set.visible)
+        return visible.length === 1
+               ? visible[0].events
+               : visible.flatMap(set => set.events).sort((a, b) => a.start - b.start)
+    }
+
+    get visibleLabels (): readonly AnnotationLabel[] {
+        const visible = this._currentAnnotationSets().filter(set => set.visible)
+        return visible.length === 1 ? visible[0].labels : visible.flatMap(set => set.labels)
+    }
+
     // ///////////////////////////////////////////// //
     //                   HELPERS                     //
     // ///////////////////////////////////////////// //
+
+    /**
+     * Can annotations be added to the set `set` in `context`: the resource is not locked or held, and the set is open
+     * to edits or the addition is the application's own, as when a file is read into a locked set.
+     */
+    protected _acceptsAdditions (set: AnnotationSet | undefined, context: PropertyChangeContext | null) {
+        return !this._annotationsLocked && this._annotationsHold === null
+            && set !== undefined && (!set.locked || context?.source === 'system')
+    }
 
     /**
      * Template-method hook for default-setup application. Modality subclasses override this to
@@ -662,6 +707,32 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     }
 
     /**
+     * The annotation sets as they stand, the active one with the events and labels of the resource.
+     */
+    protected _currentAnnotationSets (): StoredAnnotationSet[] {
+        return this._annotationSets.map(set => set.id === this._activeAnnotationSet
+            ? { ...set, events: this._events, labels: this._labels }
+            : set
+        )
+    }
+
+    /**
+     * Create an event of this resource's modality from `_template`, or null when the modality has no event class. A
+     * modality that has one overrides this.
+     */
+    protected _eventFromTemplate (_template: AnnotationEventTemplate): BiosignalAnnotationEvent | null {
+        return null
+    }
+
+    /**
+     * Create a label of this resource's modality from `_template`, or null when the modality has no label class. A
+     * modality that has one overrides this.
+     */
+    protected _labelFromTemplate (_template: AnnotationLabelTemplate): AnnotationLabel | null {
+        return null
+    }
+
+    /**
      * Pass a rearrange of the shared buffer on to whatever of this resource reads the recording's region through
      * views of its own and holds no allocation, which the memory manager cannot reposition. The manager holds the
      * buffer seqlock until the returned promise settles, so views repositioned by then are in place
@@ -744,9 +815,112 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return this._channels[idx]?.samplingRate ?? 0
     }
 
+    /**
+     * Empty the default annotation set of a resource whose buffers are released: the annotations of its file are read
+     * into it again with the file. The other sets did not come from the file and are kept. Announces nothing, since
+     * the resource is not on display.
+     */
+    protected _releaseFileAnnotations () {
+        this._annotationSets = this._currentAnnotationSets().map(set => set.id === DEFAULT_KEY
+            ? { ...set, events: [], labels: [] }
+            : set
+        )
+        if (this._activeAnnotationSet === DEFAULT_KEY) {
+            this._events = []
+            this._labels = []
+        }
+    }
+
+    /**
+     * Put `annotations` in place of the events or labels, whichever `kind` names, of the annotation set `id`.
+     */
+    protected _replaceInAnnotationSet<K extends 'events' | 'labels'> (
+        id: string,
+        kind: K,
+        annotations: StoredAnnotationSet[K],
+        context: PropertyChangeContext | null,
+    ) {
+        if (id === this._activeAnnotationSet) {
+            this._setPropertyValue(kind, annotations, { source: context?.source, callback: () => annotations })
+        } else {
+            this._setAnnotationSets(
+                this._currentAnnotationSets().map(set => set.id === id ? { ...set, [kind]: annotations } : set)
+            )
+        }
+        if (context?.source !== 'system') {
+            this.setAnnotationSetVisible(id, true)
+        }
+    }
+
+    /**
+     * Take `sets` as the annotation sets of the resource, with the set `active` as the active one, and announce what
+     * changed. The source is `'system'`, since a set that is loaded, shown or switched to is no edit.
+     */
+    protected _setAnnotationSets (sets: StoredAnnotationSet[], active = this._activeAnnotationSet) {
+        const previous = {
+            active: this._activeAnnotationSet,
+            events: this._events,
+            labels: this._labels,
+            locked: this.annotationsLocked,
+            sets: this.annotationSets,
+        }
+        const activeSet = sets.find(set => set.id === active) as StoredAnnotationSet
+        this._annotationSets = sets
+        this._activeAnnotationSet = active
+        this._events = activeSet.events
+        this._labels = activeSet.labels
+        const context = { source: 'system' } as PropertyChangeContext
+        this.dispatchPropertyChangeEvent('annotationSets', this.annotationSets, previous.sets, 'after', context)
+        if (this._activeAnnotationSet !== previous.active) {
+            this.dispatchPropertyChangeEvent(
+                'activeAnnotationSet', this._activeAnnotationSet, previous.active, 'after', context
+            )
+        }
+        if (this._events !== previous.events) {
+            this.dispatchPropertyChangeEvent('events', this._events, previous.events, 'after', context)
+        }
+        if (this._labels !== previous.labels) {
+            this.dispatchPropertyChangeEvent('labels', this._labels, previous.labels, 'after', context)
+        }
+        if (this.annotationsLocked !== previous.locked) {
+            this.dispatchPropertyChangeEvent(
+                'annotationsLocked', this.annotationsLocked, previous.locked, 'after', context
+            )
+        }
+    }
+
     // ///////////////////////////////////////////// //
     //                   METHODS                     //
     // ///////////////////////////////////////////// //
+
+    addAnnotationSets (...templates: AnnotationSetTemplate[]) {
+        const sets = this._currentAnnotationSets()
+        for (const template of templates) {
+            const locked = template.locked ?? true
+            const shared = { annotator: template.label, locked }
+            const events = template.events.map(tpl => this._eventFromTemplate({ ...tpl, ...shared }))
+            const labels = (template.labels ?? []).map(tpl => this._labelFromTemplate({ ...tpl, ...shared }))
+            if (events.includes(null) || labels.includes(null)) {
+                Log.warn(`Cannot add annotation sets to a resource of modality '${this._modality}'.`, SCOPE)
+                return false
+            }
+            const index = sets.findIndex(set => set.id === template.id)
+            const set = {
+                events: (events as BiosignalAnnotationEvent[]).sort((a, b) => a.start - b.start),
+                id: template.id,
+                label: template.label,
+                labels: labels as AnnotationLabel[],
+                locked,
+                visible: template.visible ?? sets[index]?.visible ?? true,
+            }
+            for (const item of [...set.events, ...set.labels]) {
+                item.id ||= GenericBiosignalResource.CreateUniqueId()
+            }
+            sets.splice(index < 0 ? sets.length : index, 1, set)
+        }
+        this._setAnnotationSets(sets)
+        return true
+    }
 
     async addCascadeMontage (
         name: string,
@@ -793,16 +967,18 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     addEvents (...items: BiosignalAnnotationEvent[]): void
     addEvents (context: PropertyChangeContext | null, ...items: BiosignalAnnotationEvent[]): void
     addEvents (contextOrFirst: PropertyChangeContext | BiosignalAnnotationEvent | null, ...rest: BiosignalAnnotationEvent[]): void {
-        if (this.annotationsLocked) {
+        const context = _isPropertyChangeContext(contextOrFirst) ? contextOrFirst : null
+        const setId = context?.annotationSet ?? this._activeAnnotationSet
+        const target = this._currentAnnotationSets().find(set => set.id === setId)
+        if (!target || !this._acceptsAdditions(target, context)) {
             Log.error(`Cannot add events to a resource with locked annotations.`, SCOPE)
             return
         }
-        const context = _isPropertyChangeContext(contextOrFirst) ? contextOrFirst : null
         const events = _isPropertyChangeContext(contextOrFirst) ? rest : [contextOrFirst as BiosignalAnnotationEvent, ...rest]
         const toAdd = [] as BiosignalAnnotationEvent[]
         new_loop:
         for (const newEvent of events) {
-            for (const oldEvent of this._events) {
+            for (const oldEvent of target.events) {
                 if (
                     (oldEvent.id && oldEvent.id === newEvent.id)
                     || (
@@ -822,16 +998,17 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             if (!newEvent.id) {
                 newEvent.id = GenericBiosignalResource.CreateUniqueId()
             }
+            if (target.locked) {
+                newEvent.locked = true
+            }
+            newEvent.annotator = target.label || newEvent.annotator
             toAdd.push(newEvent)
         }
         if (!toAdd.length) {
             return
         }
-        const newEvents = [...this._events, ...toAdd].sort((a, b) => a.start - b.start)
-        this._setPropertyValue('events', newEvents, {
-            source: context?.source,
-            callback: () => newEvents,
-        })
+        const newEvents = [...target.events, ...toAdd].sort((a, b) => a.start - b.start)
+        this._replaceInAnnotationSet(setId, 'events', newEvents, context)
     }
 
     addEventsFromTemplates (_context: PropertyChangeContext | null, ..._templates: AnnotationEventTemplate[]) {
@@ -845,16 +1022,18 @@ export default abstract class GenericBiosignalResource extends GenericResource i
     addLabels (...items: AnnotationLabel[]): void
     addLabels (context: PropertyChangeContext | null, ...items: AnnotationLabel[]): void
     addLabels (contextOrFirst: PropertyChangeContext | AnnotationLabel | null, ...rest: AnnotationLabel[]): void {
-        if (this.annotationsLocked) {
+        const context = _isPropertyChangeContext(contextOrFirst) ? contextOrFirst : null
+        const setId = context?.annotationSet ?? this._activeAnnotationSet
+        const target = this._currentAnnotationSets().find(set => set.id === setId)
+        if (!target || !this._acceptsAdditions(target, context)) {
             Log.error(`Cannot add labels to a resource with locked annotations.`, SCOPE)
             return
         }
-        const context = _isPropertyChangeContext(contextOrFirst) ? contextOrFirst : null
         const labels = _isPropertyChangeContext(contextOrFirst) ? rest : [contextOrFirst as AnnotationLabel, ...rest]
         const toAdd = [] as AnnotationLabel[]
         new_loop:
         for (const newLabel of labels) {
-            for (const oldLabel of this._labels) {
+            for (const oldLabel of target.labels) {
                 if (
                     (oldLabel.id && oldLabel.id === newLabel.id)
                     || (
@@ -871,16 +1050,17 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             if (!newLabel.id) {
                 newLabel.id = GenericBiosignalResource.CreateUniqueId()
             }
+            if (target.locked) {
+                newLabel.locked = true
+            }
+            newLabel.annotator = target.label || newLabel.annotator
             toAdd.push(newLabel)
         }
         if (!toAdd.length) {
             return
         }
-        const newLabels = [...this._labels, ...toAdd]
-        this._setPropertyValue('labels', newLabels, {
-            source: context?.source,
-            callback: () => newLabels,
-        })
+        const newLabels = [...target.labels, ...toAdd]
+        this._replaceInAnnotationSet(setId, 'labels', newLabels, context)
     }
 
     addLabelsFromTemplates (_context: PropertyChangeContext | null, ..._templates: AnnotationLabelTemplate[]) {
@@ -957,10 +1137,13 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             }
         })
         this._activeMontage = null
+        this._activeAnnotationSet = DEFAULT_KEY
+        this._annotationSets = [_defaultAnnotationSet()]
+        this._events = []
+        this._labels = []
         this._cacheProps = null
         this._channels.length = 0
         this._cursors.length = 0
-        this._events.length = 0
         this._filterChannelTypes = {}
         this._filters.bandreject.length = 0
         this._interruptions.clear()
@@ -1195,6 +1378,11 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return false
     }
 
+    isAnnotationEditable (annotation: { id: string, locked: boolean }) {
+        return !annotation.locked
+            && [...this._events, ...this._labels].some(item => item.id === annotation.id)
+    }
+
     async loadAndCacheSignals (): Promise<boolean> {
         // 1. Decode the study parameters (worker + header setup). This is the "load" step, and going
         //    through `load` shares a load already running rather than preparing the resource twice.
@@ -1235,12 +1423,27 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return true
     }
 
-    lockAnnotations () {
-        for (const event of this._events) {
-            event.locked = true
+    lockAnnotationSet (id: string) {
+        const target = this._currentAnnotationSets().find(set => set.id === id)
+        if (!target) {
+            return false
         }
-        for (const label of this._labels) {
-            label.locked = true
+        for (const item of [...target.events, ...target.labels]) {
+            item.locked = true
+        }
+        if (!target.locked) {
+            this._setAnnotationSets(
+                this._currentAnnotationSets().map(set => set.id === id ? { ...set, locked: true } : set)
+            )
+        }
+        return true
+    }
+
+    lockAnnotations () {
+        for (const set of this._currentAnnotationSets()) {
+            for (const item of [...set.events, ...set.labels]) {
+                item.locked = true
+            }
         }
         this.annotationsLocked = true
     }
@@ -1304,6 +1507,18 @@ export default abstract class GenericBiosignalResource extends GenericResource i
             trend.cancelTrendComputation()
         }
         this.dispatchPropertyChangeEvent('trends', newTrends, oldTrends, 'after')
+    }
+
+    removeAnnotationSet (id: string) {
+        const sets = this._currentAnnotationSets()
+        if (id === DEFAULT_KEY || !sets.some(set => set.id === id)) {
+            return false
+        }
+        this._setAnnotationSets(
+            sets.filter(set => set.id !== id),
+            id === this._activeAnnotationSet ? DEFAULT_KEY : this._activeAnnotationSet,
+        )
+        return true
     }
 
     removeEvents (...events: (string | number | BiosignalAnnotationEvent)[]): BiosignalAnnotationEvent[]
@@ -1441,6 +1656,20 @@ export default abstract class GenericBiosignalResource extends GenericResource i
         return this._service.requestSignals(range, config)
     }
 
+    setActiveAnnotationSet (id: string) {
+        const target = this._annotationSets.find(set => set.id === id)
+        if (!target) {
+            return false
+        }
+        if (id !== this._activeAnnotationSet || !target.visible) {
+            this._setAnnotationSets(
+                this._currentAnnotationSets().map(set => set.id === id ? { ...set, visible: true } : set),
+                id,
+            )
+        }
+        return true
+    }
+
     async setActiveMontage (montage: number | string | null) {
         const prevMontage = this.activeMontage
         if (montage === null) {
@@ -1491,6 +1720,19 @@ export default abstract class GenericBiosignalResource extends GenericResource i
                 this.dispatchPropertyChangeEvent('activeMontage', this.activeMontage, prevMontage) // TODO: Deprecated.
             }
         }
+    }
+
+    setAnnotationSetVisible (id: string, visible: boolean) {
+        const target = this._annotationSets.find(set => set.id === id)
+        if (!target) {
+            return false
+        }
+        if (target.visible !== visible) {
+            this._setAnnotationSets(
+                this._currentAnnotationSets().map(set => set.id === id ? { ...set, visible } : set)
+            )
+        }
+        return true
     }
 
     setDefaultSensitivity (value: number) {

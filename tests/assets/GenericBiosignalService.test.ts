@@ -45,6 +45,7 @@ vi.mock('../../src/util', () => ({
 }))
 
 vi.mock('../../src/util/constants', () => ({
+    DEFAULT_KEY: 'default',
     INDEX_NOT_ASSIGNED: -1,
     NUMERIC_ERROR_VALUE: -1,
 }))
@@ -176,7 +177,9 @@ describe('GenericBiosignalService', () => {
             await service.handleMessage({
                 data: { action: 'cache-signals', range: [0, 50], events },
             } as any)
-            expect(mockRecording.addEventsFromTemplates).toHaveBeenCalledWith({ source: 'system' }, ...events)
+            expect(mockRecording.addEventsFromTemplates).toHaveBeenCalledWith(
+                { annotationSet: 'default', source: 'system' }, ...events
+            )
         })
 
         it('should handle cache-signals with interruptions', async () => {

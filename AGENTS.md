@@ -234,6 +234,8 @@ Key properties:
 - `visibleChannels` → `activeMontage.channels` (filtered) if montage active, else `_channels` (source)
 - `signalCacheStatus: [start, end]` — a loaded run of the recording: all of it while the cache fills in order, otherwise the run around the view (or the run the fill is extending); the full-load reader keeps the runs in `_loadedParts` and never reports the mutex's updated range, which spans gaps. The range is in recording time on both paths; the rolling path offsets `_getSignalUpdatedCacheRange()` (cache time, relative to the window) by the window start and converts once, because `getSignalUpdatedRange()` is already in recording time and converting it again adds every gap twice
 
+**Annotation sets.** `_events` and `_labels` hold the annotations of the active annotation set, and `_annotationSets` every set. What `_annotationSets` holds for the active one goes stale as it is edited, so sets are read through `_currentAnnotationSets()` and replaced through `_setAnnotationSets()`, which announces what changed as a `'system'` change. Read `events` for what is edited, saved or exported and `visibleEvents` for what is drawn or listed. Annotations read from a file are added with `annotationSet: DEFAULT_KEY` in the context: they arrive while the signal is still being cached, when another set may already be active. A modality takes sets by overriding `_eventFromTemplate` and `_labelFromTemplate`.
+
 Setting `activeMontage` stops prior montage signal caching, updates filters, and relays channel change events to resource listeners. All filter mutations (`setHighpassFilter` etc.) are async — they await `activeMontage.updateFilters()` which sends a commission to the montage worker.
 
 ### MontageService + MontageWorker

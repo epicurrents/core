@@ -38,6 +38,12 @@ export const FLOAT32_EPS = 2**-23
 export const FLOAT64_EPS = Number.EPSILON
 
 /**
+ * Key of the default entry in a keyed collection, such as a map or a list of items told apart by id. The annotation set
+ * a biosignal resource has from the start goes by it.
+ */
+export const DEFAULT_KEY = 'default'
+
+/**
  * Array index position is not active or has not been assigned yet.
  */
 export const INDEX_NOT_ASSIGNED = -1

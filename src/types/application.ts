@@ -887,6 +887,11 @@ export type NullProtoObject = {
  * call sites that only need a subset of the metadata.
  */
 export type PropertyChangeContext = {
+    /**
+     * Id of the annotation set an addition of events or labels goes to, when it is not the active one, such as the
+     * default set for the annotations of the resource's file.
+     */
+    annotationSet?: string
     /** Override the dispatched event name. */
     event?: string
     /**

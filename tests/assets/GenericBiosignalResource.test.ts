@@ -524,6 +524,234 @@ describe('GenericBiosignalResource', () => {
         })
     })
 
+    describe('annotationSets', () => {
+        /** A resource whose events and labels are plain copies of their templates. */
+        class SetResource extends TestBiosignalResource {
+            protected _created = 0
+            protected override _eventFromTemplate (template: any) {
+                return { ...template, id: `set-evt-${++this._created}` } as any
+            }
+            protected override _labelFromTemplate (template: any) {
+                return { ...template, id: `set-lbl-${++this._created}` } as any
+            }
+            releaseFile () {
+                this._releaseFileAnnotations()
+            }
+        }
+        const seizure = (start: number, duration = 10) =>
+            ({ class: 'event', codes: { hed: 'x' }, duration, priority: 400, start, value: null }) as any
+        const own = (start: number, id = `own-${start}`) =>
+            ({ annotator: '', duration: 1, id, locked: false, start }) as any
+        const note = (value: string) =>
+            ({ class: 'label', codes: {}, label: value, priority: 200, type: 'label', value }) as any
+        const starts = (events: readonly any[]) => events.map(e => [e.annotator, e.start])
+        const raters = () => [
+            { id: 'a', label: 'Rater A', events: [seizure(20), seizure(5)] },
+            { id: 'b', label: 'Rater B', events: [seizure(5)], labels: [note('poor')] },
+        ]
+
+        it('starts with the default set active, which holds what is added', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(1))
+            expect(resource.activeAnnotationSet).toBe('default')
+            expect(resource.annotationSets).toMatchObject([{ id: 'default', label: '', locked: false, visible: true }])
+            expect(resource.annotationSets[0].events).toBe(resource.events)
+            expect(resource.visibleEvents).toBe(resource.events)
+        })
+
+        it('adds locked sets beside the active one, seen in the visible annotations only', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(15))
+            expect(resource.addAnnotationSets(...raters())).toBe(true)
+            expect(starts(resource.events)).toEqual([['', 15]])
+            expect(resource.labels).toHaveLength(0)
+            expect(starts(resource.visibleEvents)).toEqual([
+                ['Rater A', 5], ['Rater B', 5], ['', 15], ['Rater A', 20],
+            ])
+            expect(resource.visibleLabels.map(l => [l.annotator, l.value, l.locked])).toEqual([['Rater B', 'poor', true]])
+            expect(resource.annotationSets.map(s => [s.id, s.events.length, s.locked, s.visible])).toEqual([
+                ['default', 1, false, true], ['a', 2, true, true], ['b', 1, true, true],
+            ])
+            expect(resource.annotationSets[1].events.every(e => e.locked)).toBe(true)
+        })
+
+        it('keeps an event added over an identical one of another set, and refuses a duplicate in its own', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addAnnotationSets(...raters())
+            resource.addEvents({ ...seizure(5), id: 'first' })
+            resource.addEvents({ ...seizure(5), id: 'again' })
+            expect(resource.events.map(e => e.id)).toEqual(['first'])
+        })
+
+        it('hides and shows a set without touching the active one', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(1))
+            resource.addAnnotationSets(...raters())
+            expect(resource.setAnnotationSetVisible('b', false)).toBe(true)
+            expect(starts(resource.visibleEvents)).toEqual([['', 1], ['Rater A', 5], ['Rater A', 20]])
+            expect(resource.annotationSets[2]).toMatchObject({ id: 'b', visible: false })
+            expect(resource.annotationSets[2].events).toHaveLength(1)
+            resource.setAnnotationSetVisible('b', true)
+            expect(resource.visibleEvents).toHaveLength(4)
+            expect(resource.events).toHaveLength(1)
+        })
+
+        it('shows no events with every set hidden, and the active set again once the user adds to it', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.setAnnotationSetVisible('default', false)
+            expect(resource.visibleEvents).toHaveLength(0)
+            resource.addEvents({ source: 'system' }, own(1))
+            expect(resource.visibleEvents).toHaveLength(0)
+            resource.addEvents(own(2))
+            expect(resource.visibleEvents).toHaveLength(2)
+        })
+
+        it('edits an unlocked set once it is active, under the name of the set, and keeps the edits when another is', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(1))
+            resource.addAnnotationSets({ ...raters()[0], locked: false, visible: false })
+            expect(resource.setActiveAnnotationSet('a')).toBe(true)
+            expect(resource.annotationSets[1].visible).toBe(true)
+            resource.addEvents(own(9))
+            resource.removeEvents(resource.events[0])
+            expect(starts(resource.events)).toEqual([['Rater A', 9], ['Rater A', 20]])
+            resource.setActiveAnnotationSet('default')
+            expect(starts(resource.events)).toEqual([['', 1]])
+            expect(starts(resource.annotationSets[1].events)).toEqual([['Rater A', 9], ['Rater A', 20]])
+        })
+
+        it('leaves the annotations of the other sets alone when removing', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addAnnotationSets({ ...raters()[0], locked: false })
+            expect(resource.removeEvents(resource.annotationSets[1].events[0])).toHaveLength(0)
+            expect(resource.annotationSets[1].events).toHaveLength(2)
+        })
+
+        it('tells what can be edited: the unlocked annotations of the active set', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(1), { ...own(2), locked: true })
+            resource.addAnnotationSets({ ...raters()[0], locked: false })
+            const [mine, locked] = resource.events
+            const [other] = resource.annotationSets[1].events
+            expect([mine, locked, other].map(e => resource.isAnnotationEditable(e))).toEqual([true, false, false])
+            resource.setActiveAnnotationSet('a')
+            expect([mine, locked, other].map(e => resource.isAnnotationEditable(e))).toEqual([false, false, true])
+        })
+
+        it('adds what a file brings to the default set, whichever is active, and even when that is locked', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addAnnotationSets({ ...raters()[0], locked: false })
+            resource.setActiveAnnotationSet('a')
+            const context = { annotationSet: 'default', source: 'system' } as const
+            resource.addEvents(context, own(1))
+            resource.addLabels(context, { ...note('file'), id: 'l1' })
+            expect(resource.events).toHaveLength(2)
+            expect(resource.labels).toHaveLength(0)
+            resource.lockAnnotationSet('default')
+            resource.addEvents(context, own(3))
+            expect(resource.annotationSets[0].events.map(e => [e.start, e.locked])).toEqual([[1, true], [3, true]])
+            expect(resource.annotationSets[0].labels).toHaveLength(1)
+        })
+
+        it('locks a set for good, refusing edits while it is the active one', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addAnnotationSets({ ...raters()[0], locked: false })
+            resource.setActiveAnnotationSet('a')
+            const dispatch = vi.spyOn(resource, 'dispatchPropertyChangeEvent')
+            expect(resource.lockAnnotationSet('a')).toBe(true)
+            expect(dispatch.mock.calls.filter(call => call[0] === 'annotationsLocked')).toHaveLength(1)
+            expect(resource.annotationsLocked).toBe(true)
+            expect(resource.events.every(e => e.locked)).toBe(true)
+            resource.addEvents(own(1))
+            expect(resource.removeEvents(resource.events[0])).toHaveLength(0)
+            expect(resource.events).toHaveLength(2)
+            resource.setActiveAnnotationSet('default')
+            expect(resource.annotationsLocked).toBe(false)
+            expect(resource.lockAnnotationSet('nope')).toBe(false)
+        })
+
+        it('locks the annotations of every set with the resource', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(1))
+            resource.addAnnotationSets({ ...raters()[0], locked: false })
+            resource.lockAnnotations()
+            expect(resource.visibleEvents.every(e => e.locked)).toBe(true)
+        })
+
+        it('takes, shows and hides sets on a locked and on a held resource', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.annotationsHold = 'Held for the review.'
+            resource.addAnnotationSets(raters()[0])
+            expect(resource.visibleEvents).toHaveLength(2)
+            resource.lockAnnotations()
+            resource.setAnnotationSetVisible('a', false)
+            expect(resource.visibleEvents).toHaveLength(0)
+        })
+
+        it('replaces a set in its place, keeping its visibility and the active set', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addAnnotationSets(...raters())
+            resource.setAnnotationSetVisible('b', false)
+            resource.setActiveAnnotationSet('a')
+            resource.addAnnotationSets(
+                { id: 'a', label: 'Rater A', events: [seizure(7)] },
+                { id: 'b', label: 'Rater B', events: [seizure(8)] },
+            )
+            expect(resource.annotationSets.map(s => [s.id, s.visible])).toEqual([
+                ['default', true], ['a', true], ['b', false],
+            ])
+            expect(resource.activeAnnotationSet).toBe('a')
+            expect(starts(resource.events)).toEqual([['Rater A', 7]])
+        })
+
+        it('removes a set, going back to the default one, which stays', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(1))
+            resource.addAnnotationSets(...raters())
+            resource.setActiveAnnotationSet('a')
+            expect(resource.removeAnnotationSet('a')).toBe(true)
+            expect(resource.annotationSets.map(s => s.id)).toEqual(['default', 'b'])
+            expect(resource.activeAnnotationSet).toBe('default')
+            expect(starts(resource.events)).toEqual([['', 1]])
+            expect(resource.removeAnnotationSet('default')).toBe(false)
+            expect(resource.removeAnnotationSet('a')).toBe(false)
+        })
+
+        it('announces sets as system changes, and events only when the active set gives others', () => {
+            const resource = new SetResource('Test', 'eeg')
+            const dispatch = vi.spyOn(resource, 'dispatchPropertyChangeEvent')
+            resource.addAnnotationSets(...raters())
+            resource.setAnnotationSetVisible('a', false)
+            expect(dispatch.mock.calls.map(call => call[0])).toEqual(['annotationSets', 'annotationSets'])
+            dispatch.mockClear()
+            resource.setActiveAnnotationSet('b')
+            expect(dispatch.mock.calls.map(call => call[0])).toEqual([
+                'annotationSets', 'activeAnnotationSet', 'events', 'labels', 'annotationsLocked',
+            ])
+            expect(dispatch.mock.calls.every(call => call[4]?.source === 'system')).toBe(true)
+        })
+
+        it('empties only the default set when the buffers of the file are released', () => {
+            const resource = new SetResource('Test', 'eeg')
+            resource.addEvents(own(1))
+            resource.addAnnotationSets(...raters())
+            resource.releaseFile()
+            expect(resource.events).toHaveLength(0)
+            expect(resource.visibleEvents).toHaveLength(3)
+            resource.setActiveAnnotationSet('a')
+            resource.releaseFile()
+            expect(resource.events).toHaveLength(2)
+        })
+
+        it('answers false for an unknown set and for a modality without annotation classes', () => {
+            const resource = new TestBiosignalResource('Test', 'eeg')
+            expect(resource.setAnnotationSetVisible('a', false)).toBe(false)
+            expect(resource.setActiveAnnotationSet('a')).toBe(false)
+            expect(resource.addAnnotationSets(raters()[0])).toBe(false)
+            expect(resource.annotationSets).toHaveLength(1)
+        })
+    })
+
     describe('annotationsHold', () => {
         const spike = (id: string, start: number) =>
             ({ id, start, duration: 1, type: 'spike', label: id, channels: [] } as any)
@@ -997,9 +1225,11 @@ describe('GenericBiosignalResource', () => {
             resource.addEvents(
                 { id: 'evt-1', start: 10, duration: 1, type: 'spike', label: 'A', channels: [] } as any,
             )
+            resource.addLabels({ id: 'lbl-1', label: 'B', value: 'B' } as any)
             await resource.destroy()
             expect(resource.channels).toEqual([])
             expect(resource.events).toEqual([])
+            expect(resource.labels).toEqual([])
             expect(resource.activeMontage).toBeNull()
             expect(resource.state).toBe('destroyed')
         })
